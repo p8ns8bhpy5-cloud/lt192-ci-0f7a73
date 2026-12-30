@@ -7075,7 +7075,7 @@ static UIWindow *gLTCardPreviewWindow = nil;
 static NSMutableArray<BTTimeLabel *> *gLTCardLabels = nil;
 static NSMutableArray<UIView *> *gLTCardFadedViews = nil;
 static __weak UIView *gLTEditNativeTimeAnchor = nil;
-static const char kLTCardOrigOpacityKey;
+static const char kLTCardOrigOpacityKey = 0;
 
 static BOOL LTClockPreviewIsOwnView(UIView *v) {
     if (!v) return YES;
