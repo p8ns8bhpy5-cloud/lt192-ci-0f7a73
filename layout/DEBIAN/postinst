@@ -1,5 +1,5 @@
 #!/bin/sh
-# LockTime v196 postinst（回退 189 原生链路 + 原生框拉长短 + 安全原子安装）
+# LockTime v197 postinst（回退 189 原生链路 + 原生框拉长短 + 安全原子安装）
 # 铁律：
 #  1) 绝不 cp -f 原地覆盖运行中的 dylib（192 曾因此把 SpringBoard mmap 页写坏触发 SIGBUS，留下安全模式文件）。
 #     统一先 cp 到同目录临时文件，chmod 后再 mv -f 原子替换目录项。
@@ -117,8 +117,8 @@ for src in "$DL/axs66.otf" \
 done
 
 {
-    echo "===== LockTime v196 postinst $(date) ====="
-    echo "POSTINST v196: atomic-copy done, no SB kill; JBROOT=[$JBROOT] EKSAFE: $EK_STATE"
+    echo "===== LockTime v197 postinst $(date) ====="
+    echo "POSTINST v197: atomic-copy done, no SB kill; JBROOT=[$JBROOT] EKSAFE: $EK_STATE"
     ls -ld "$JBROOT/Library/MobileSubstrate/DynamicLibraries" "$JBROOT/usr/lib/TweakInject" "$JBROOT/usr/lib/ellekit" 2>&1 || true
     ls -la "$TI" 2>&1 | head -60 || true
     for p in "$DL/LockTime.dylib" \
