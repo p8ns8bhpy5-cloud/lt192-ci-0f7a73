@@ -145,6 +145,8 @@ chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 # 201：重启 PosterBoard 使其立即加载新 LockTimePB.dylib（Respring 不会重启常驻 PosterBoard）。
 # 绝不杀 SpringBoard；同时 SB 内 LTPosterBoardWatchdogTick 会兜底检测未加载 v201 的 PB 并发 SIGKILL 触发系统重拉。
 rm -f /var/mobile/Library/LockTime.pbstate.plist /var/mobile/Library/LockTime.sbstate.plist /var/mobile/Library/LockTime.editstate.plist 2>/dev/null || true
+chmod 1777 /private/var/tmp 2>/dev/null || true
+rm -f /private/var/tmp/locktime.pbstate.plist /private/var/tmp/locktime.sbstate.plist /private/var/tmp/locktime.pb.ctor /private/var/tmp/locktime.pb.singleton.lock /private/var/tmp/LockTimePB.log 2>/dev/null || true
 JBROOT_R="${JBROOT:-/var/jb}"
 KA=""
 for k in "$JBROOT_R/usr/bin/killall" "$JBROOT_R/bin/killall" /var/jb/usr/bin/killall /usr/bin/killall /bin/killall; do
@@ -174,9 +176,9 @@ if [ -n "$PSB" ]; then
     done
     PB_KILL_INFO="$PB_KILL_INFO + ps-kill($PSB)"
 fi
-echo "POSTINST v201: PosterBoard restart attempted ($PB_KILL_INFO), SpringBoard untouched" >> /var/mobile/LockTime.install.log 2>/dev/null || true
-if [ -f /var/mobile/LockTimePB.ctor ]; then
-    echo "POSTINST v201: OLD LockTimePB.ctor: $(head -n 2 /var/mobile/LockTimePB.ctor 2>/dev/null | tr '\n' ' ')" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+echo "POSTINST v202: PosterBoard restart attempted ($PB_KILL_INFO), SpringBoard untouched" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+if [ -f /private/var/tmp/locktime.pb.ctor ]; then
+    echo "POSTINST v202: leftover tmp ctor: $(head -n 2 /private/var/tmp/locktime.pb.ctor 2>/dev/null | tr '\n' ' ')" >> /var/mobile/LockTime.install.log 2>/dev/null || true
 fi
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 

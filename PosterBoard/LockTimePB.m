@@ -1,5 +1,5 @@
 //
-//  LockTimePB.m  (v201)
+//  LockTimePB.m  (v202)
 //  PosterBoard 侧原生锁屏编辑辅助模块（仅注入 com.apple.PosterBoard）。
 //  职责边界（极精简、零自绘时钟、零自绘把手、零自绘外框）：
 //   1) 在 PosterBoard 进程内找到真正的 PREditorRootViewController 与 titleReticleView，
@@ -29,10 +29,11 @@
 #import <dlfcn.h>
 #import <math.h>
 
-static NSString *const kPBVersionTag    = @"v201";
-static NSString *const kPBStatePath     = @"/var/mobile/Library/LockTime.pbstate.plist";
-static NSString *const kSBPBStatePath   = @"/var/mobile/Library/LockTime.sbstate.plist";
-static NSString *const kPBLogPath       = @"/var/mobile/LockTimePB.log";
+static NSString *const kPBVersionTag    = @"v202";
+static NSString *const kPBStatePath     = @"/private/var/tmp/locktime.pbstate.plist";
+static NSString *const kSBPBStatePath   = @"/private/var/tmp/locktime.sbstate.plist";
+static NSString *const kPBLogPath       = @"/private/var/tmp/LockTimePB.log";
+static NSString *const kPBCTorPath      = @"/private/var/tmp/locktime.pb.ctor";
 static NSString *const kPBPrefsPath     = @"/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist";
 static CFStringRef const kPBStateDarwin = CFSTR("com.xiaoyu.locktime.pbstate");
 
@@ -66,19 +67,60 @@ static NSTimeInterval gPBLastStateSigAt = 0.0;
 static NSString *gPBLastStateSig = nil;
 
 // ===================== 基础工具 =====================
+// 202：跨 uid 共享目录 /private/var/tmp（1777，LiquidGlaze 实测 PosterBoard 可写）。
+// 统一用 O_WRONLY|O_CREAT + ftruncate + write 直写并 chmod 0666，不用原子 rename
+// （/var/tmp 带 sticky bit，跨 uid 替换非本人文件会被拒；0666 则双方都能覆盖写）。
+static BOOL PBWriteBytesDirect(NSString *path, NSData *data) {
+    if (!path || !data || data.length == 0) return NO;
+    int fd = open(path.UTF8String, O_WRONLY | O_CREAT, 0666);
+    if (fd < 0) return NO;
+    ftruncate(fd, 0);
+    const uint8_t *p = (const uint8_t *)data.bytes;
+    NSUInteger off = 0, total = data.length;
+    while (off < total) {
+        ssize_t n = write(fd, p + off, total - off);
+        if (n <= 0) { if (errno == EINTR) continue; close(fd); return NO; }
+        off += (NSUInteger)n;
+    }
+    close(fd);
+    chmod(path.UTF8String, 0666);
+    return YES;
+}
+
+static BOOL PBWritePlistDirect(NSDictionary *d, NSString *path) {
+    @try {
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:d
+                        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        if (!data) return NO;
+        return PBWriteBytesDirect(path, data);
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+static NSDictionary *PBReadPlistDirect(NSString *path) {
+    @try {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data || data.length < 4) return nil;
+        id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+        return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+    } @catch (__unused NSException *e) { return nil; }
+}
+
 static void PBLog(NSString *msg) {
     @try {
-        NSString *line = [NSString stringWithFormat:@"%@ [PB201] %@\n", [NSDate date], msg ?: @""];
+        NSString *line = [NSString stringWithFormat:@"%@ [PB202] %@\n", [NSDate date], msg ?: @""];
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kPBLogPath];
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        } else {
-            [data writeToFile:kPBLogPath atomically:YES];
+        int fd = open(kPBLogPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            const uint8_t *p = (const uint8_t *)data.bytes;
+            NSUInteger off = 0;
+            while (off < data.length) {
+                ssize_t n = write(fd, p + off, data.length - off);
+                if (n <= 0) break;
+                off += (NSUInteger)n;
+            }
+            close(fd);
+            chmod(kPBLogPath.UTF8String, 0666);
         }
-        chmod(kPBLogPath.UTF8String, 0666);
     } @catch (__unused NSException *e) {}
 }
 
@@ -545,15 +587,17 @@ static void PBReadEditorLabelStyle(UIView *rootV) {
                 }
             }
             NSString *ps = font.fontName;
-            if (ps.length && !gPBEntryFontPS) {
-                gPBEntryFontPS = [ps copy];
-                PBLog([NSString stringWithFormat:@"[FONT] 记录会话初始字体 fontName=%@", ps]);
+            // 202：去掉 _wdth_wght... 等可变轴变体后缀，只比字体族基础前缀，避免拖粗细滑杆改字体名被误判为切了字体卡
+            NSString *psBase = ps ? [[ps componentsSeparatedByString:@"_"] firstObject] : @"";
+            if (psBase.length && !gPBEntryFontPS) {
+                gPBEntryFontPS = [psBase copy];
+                PBLog([NSString stringWithFormat:@"[FONT] 记录会话初始字体族 fontBase=%@ (raw=%@)", psBase, ps]);
             }
-            if (ps.length && gPBEntryFontPS.length) {
-                BOOL other = ![ps isEqualToString:gPBEntryFontPS];
+            if (psBase.length && gPBEntryFontPS.length) {
+                BOOL other = ![psBase isEqualToString:gPBEntryFontPS];
                 if (other != gPBFontOther) {
                     gPBFontOther = other;
-                    PBLog([NSString stringWithFormat:@"[FONT] 字体卡切换 fontOther=%d (当前=%@ 初始=%@)", other, ps, gPBEntryFontPS]);
+                    PBLog([NSString stringWithFormat:@"[FONT] 字体卡切换 fontOther=%d (当前=%@ 初始=%@)", other, psBase, gPBEntryFontPS]);
                 }
             }
         }
@@ -663,8 +707,16 @@ static void PBWriteStateNow(BOOL notify, NSString *reason) {
         }
         st[@"winLevel"] = @(winLevel);
 
-        [st writeToFile:kPBStatePath atomically:YES];
-        chmod(kPBStatePath.UTF8String, 0666);
+        BOOL okWrite = PBWritePlistDirect(st, kPBStatePath);
+        if (!okWrite) {
+            static NSTimeInterval sLastErrLog = 0.0;
+            if (now - sLastErrLog > 3.0) {
+                sLastErrLog = now;
+                PBLog([NSString stringWithFormat:@"[STATE] 写 %@ 失败 errno=%d，尝试 chmod 重试", kPBStatePath, errno]);
+            }
+            int fd2 = open(kPBStatePath.UTF8String, O_WRONLY | O_CREAT, 0666);
+            if (fd2 >= 0) { close(fd2); PBWritePlistDirect(st, kPBStatePath); }
+        }
         gPBLastStateWriteAt = now;
         gPBLastHeartbeatAt = now;
         if (notify) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), kPBStateDarwin, NULL, NULL, YES);
@@ -685,8 +737,8 @@ static void PBReadSBState(void) {
     if (now - gPBLastSBStateReadAt < 0.12) return;
     gPBLastSBStateReadAt = now;
     @try {
-        NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:kSBPBStatePath];
-        gPBCachedSBState = [st isKindOfClass:[NSDictionary class]] ? st : nil;
+        NSDictionary *st = PBReadPlistDirect(kSBPBStatePath);
+        gPBCachedSBState = st;
     } @catch (__unused NSException *e) { gPBCachedSBState = nil; }
 }
 
@@ -726,7 +778,7 @@ static void PBEditorEvaluate(NSString *why) {
             PBReadEditorLabelStyle(rootV);
             if (!gPBEntryFontPS) {
                 UIFont *f = (UIFont *)PBCallObject(PBFindProminentTimeViewInView(rootV), NSSelectorFromString(@"baseFont"));
-                if (f.fontName) gPBEntryFontPS = [f.fontName copy];
+                if (f.fontName) gPBEntryFontPS = [[f.fontName componentsSeparatedByString:@"_"] firstObject];
             }
 
             if (PBFeatureEnabled() && !gPBFontOther) {
@@ -747,6 +799,13 @@ static void PBEditorEvaluate(NSString *why) {
                 PBApplyReticleStretchBottom(0.0, NO);
             }
         } else {
+            static NSTimeInterval sLastDiagLog = 0.0;
+            if ((rootV || ret) && now - sLastDiagLog > 1.5) {
+                sLastDiagLog = now;
+                PBLog([NSString stringWithFormat:@"[DIAG-BOX] 未满足可见时间框条件: rootV=%d ret=%@ win=%@ chainOK=%d winR=%@ pw=%.1f centerOK=%d fullOK=%d latched=%d",
+                      rootV != nil, ret ? NSStringFromClass([ret class]) : @"nil", ret.window ? NSStringFromCGRect(ret.window.bounds) : @"nil",
+                      chainOK, NSStringFromCGRect(winR), pw, centerXOK, fullSize, latchedExit]);
+            }
             if (sPBPrevReportedActive && !latchedExit) {
                 // 未经按钮而原生框消失（手势退出/系统切走）：标记 gone，SB 收到 active=NO 即定格当前 HGHT
                 gPBLastAction = @"gone";
@@ -904,30 +963,36 @@ static void PBInstallHooks(void) {
     dispatch_source_set_event_handler(timer, ^{ PBEditorEvaluate(@"tick"); });
     dispatch_resume(timer);
 
-    PBLog([NSString stringWithFormat:@"LockTimePB v201 已启动：rootCls=%d retFramesHook=%d pdcCls=%d stylingHook=%d colorHook=%d timeViewCls=%d",
+    PBLog([NSString stringWithFormat:@"LockTimePB v202 已启动：rootCls=%d retFramesHook=%d pdcCls=%d stylingHook=%d colorHook=%d timeViewCls=%d",
           rootCls != nil, sPBRootReticleFrames != NULL, pdcCls != nil, sPBStylingCfg != NULL, sPBSetTextColor != NULL, tvCls != nil]);
 }
 
 __attribute__((constructor))
-static void LockTimePB201Constructor(void) {
+static void LockTimePB202Constructor(void) {
     @autoreleasepool {
+        // 202：bundle id / processName / getprogname 三路任一命中即识别 PosterBoard，避免早期 mainBundle 未就绪误判
         NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
         NSString *pn = [[NSProcessInfo processInfo] processName] ?: @"";
-        if (![bid isEqualToString:@"com.apple.PosterBoard"] && ![pn isEqualToString:@"PosterBoard"]) return;
+        const char *gp = getprogname();
+        NSString *prog = gp ? [NSString stringWithUTF8String:gp] : @"";
+        BOOL isPB = ([bid isEqualToString:@"com.apple.PosterBoard"] || [pn isEqualToString:@"PosterBoard"] || [prog isEqualToString:@"PosterBoard"]);
+        if (!isPB) return;
 
-        int fd = open("/var/mobile/Library/LockTimePB.singleton.lock", O_CREAT | O_RDWR, 0644);
+        int fd = open("/private/var/tmp/locktime.pb.singleton.lock", O_WRONLY | O_CREAT, 0666);
         if (fd >= 0) {
-            if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return; }
+            fchmod(fd, 0666);
+            // 锁文件异常绝不阻断 dylib 初始化（PosterBoard 同一时刻只有一个实例）
+            (void)flock(fd, LOCK_EX | LOCK_NB);
         }
 
         @try {
             Dl_info info;
             NSString *selfPath = @"(unknown)";
-            if (dladdr((void *)&LockTimePB201Constructor, &info) && info.dli_fname) selfPath = [NSString stringWithUTF8String:info.dli_fname];
-            NSString *mark = [NSString stringWithFormat:@"version=v201\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
-                              [NSDate date], pn, getpid(), selfPath];
-            [mark writeToFile:@"/var/mobile/LockTimePB.ctor" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            chmod("/var/mobile/LockTimePB.ctor", 0666);
+            if (dladdr((void *)&LockTimePB202Constructor, &info) && info.dli_fname) selfPath = [NSString stringWithUTF8String:info.dli_fname];
+            NSString *mark = [NSString stringWithFormat:@"version=v202\ntime=%@\nproc=%@ bid=%@ prog=%@\npid=%d\nselfPath=%@\n",
+                              [NSDate date], pn, bid, prog, getpid(), selfPath];
+            PBWriteBytesDirect(kPBCTorPath, [mark dataUsingEncoding:NSUTF8StringEncoding]);
+            PBLog([NSString stringWithFormat:@"LockTimePB v202 ctor 执行成功 pid=%d selfPath=%@", getpid(), selfPath]);
         } @catch (__unused NSException *e) {}
 
         dispatch_async(dispatch_get_main_queue(), ^{

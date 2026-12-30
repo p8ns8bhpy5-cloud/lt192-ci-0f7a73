@@ -14,6 +14,7 @@ case "$1" in
         rm -f /var/mobile/Library/LockTimePB.singleton.lock
         rm -f /var/mobile/Library/LockTime.pbstate.plist /var/mobile/Library/LockTime.sbstate.plist
         rm -f /var/mobile/LockTimePB.ctor /var/mobile/LockTimePB.log
+        rm -f /private/var/tmp/locktime.pbstate.plist /private/var/tmp/locktime.sbstate.plist /private/var/tmp/locktime.pb.ctor /private/var/tmp/locktime.pb.singleton.lock /private/var/tmp/LockTimePB.log
         rm -f /var/jb/usr/lib/TweakInject/LockTimePB.dylib /var/jb/usr/lib/TweakInject/LockTimePB.plist
         rm -f /var/mobile/LockTime.ctor
         rm -f /var/mobile/LockTime.log
