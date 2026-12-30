@@ -7075,8 +7075,10 @@ static BOOL LTClockPreviewMatchesNativeClock(UIView *v) {
         if ([v isKindOfClass:[UILabel class]]) {
             txt = ((UILabel *)v).text;
         } else if ([v respondsToSelector:NSSelectorFromString(@"text")]) {
-            const char *rt = method_getReturnType(class_getInstanceMethod([v class], NSSelectorFromString(@"text")), NULL, 0);
-            if (rt && rt[0] == '@') {
+            Method tm = class_getInstanceMethod([v class], NSSelectorFromString(@"text"));
+            char rt[8] = {0};
+            if (tm) method_getReturnType(tm, rt, sizeof(rt));
+            if (tm && rt[0] == '@') {
                 id tv = ((id (*)(id, SEL))objc_msgSend)(v, NSSelectorFromString(@"text"));
                 if ([tv isKindOfClass:[NSString class]]) txt = (NSString *)tv;
             }
