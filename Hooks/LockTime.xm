@@ -7009,6 +7009,37 @@ static void LTDiscoverNativeTitleBox(id preEditorVC, UIWindow *overlayWindow) {
     }
 }
 
+// 202：/private/var/tmp 直写共享 plist（0666，不用原子 rename，兼容跨 uid sticky 目录）
+static BOOL LTWritePlistShared(NSDictionary *d, NSString *path) {
+    @try {
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:d
+                        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        if (!data || data.length == 0) return NO;
+        int fd = open(path.UTF8String, O_WRONLY | O_CREAT, 0666);
+        if (fd < 0) return NO;
+        ftruncate(fd, 0);
+        const uint8_t *p = (const uint8_t *)data.bytes;
+        NSUInteger off = 0;
+        while (off < data.length) {
+            ssize_t n = write(fd, p + off, data.length - off);
+            if (n <= 0) { if (errno == EINTR) continue; close(fd); return NO; }
+            off += (NSUInteger)n;
+        }
+        close(fd);
+        chmod(path.UTF8String, 0666);
+        return YES;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+static NSDictionary *LTReadPlistShared(NSString *path) {
+    @try {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data || data.length < 4) return nil;
+        id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+        return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+    } @catch (__unused NSException *e) { return nil; }
+}
+
 static void LTPBWriteSBState(BOOL previewOn, CGFloat reticleBottom) {
     static NSTimeInterval sLastW = 0.0;
     static CGFloat sLastH = -1.0, sLastB = -1.0;
@@ -7083,37 +7114,6 @@ static BOOL LTClockPreviewMatchesNativeClock(UIView *v) {
         return [cn containsString:@"ProminentTimeView"];
     } @catch (__unused NSException *e) {}
     return NO;
-}
-
-// 202：/private/var/tmp 直写共享 plist（0666，不用原子 rename，兼容跨 uid sticky 目录）
-static BOOL LTWritePlistShared(NSDictionary *d, NSString *path) {
-    @try {
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:d
-                        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-        if (!data || data.length == 0) return NO;
-        int fd = open(path.UTF8String, O_WRONLY | O_CREAT, 0666);
-        if (fd < 0) return NO;
-        ftruncate(fd, 0);
-        const uint8_t *p = (const uint8_t *)data.bytes;
-        NSUInteger off = 0;
-        while (off < data.length) {
-            ssize_t n = write(fd, p + off, data.length - off);
-            if (n <= 0) { if (errno == EINTR) continue; close(fd); return NO; }
-            off += (NSUInteger)n;
-        }
-        close(fd);
-        chmod(path.UTF8String, 0666);
-        return YES;
-    } @catch (__unused NSException *e) { return NO; }
-}
-
-static NSDictionary *LTReadPlistShared(NSString *path) {
-    @try {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        if (!data || data.length < 4) return nil;
-        id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
-        return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
-    } @catch (__unused NSException *e) { return nil; }
 }
 
 static NSDictionary *LTPBReadStateCached(BOOL force) {
