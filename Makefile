@@ -24,7 +24,7 @@ LockTime_LDFLAGS = -undefined dynamic_lookup
 LockTimePB_FILES = PosterBoard/LockTimePB.m PosterBoard/LTNativeStretch.m
 LockTimePB_CFLAGS = -fobjc-arc -I./PosterBoard -I./Sources \
                     -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
-                    -Wno-unused-parameter -Wno-unused-value
+                    -Wno-unused-parameter -Wno-unused-value -Wno-deprecated-declarations
 LockTimePB_FRAMEWORKS = UIKit Foundation CoreFoundation CoreText QuartzCore
 LockTimePB_LOGOS_DEFAULT_GENERATOR = internal
 LockTimePB_LDFLAGS = -undefined dynamic_lookup

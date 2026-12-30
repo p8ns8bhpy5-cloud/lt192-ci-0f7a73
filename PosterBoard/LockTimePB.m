@@ -263,8 +263,26 @@ static UIView *PBFindProminentTimeViewInHost(UIView *host) {
     return out.firstObject;
 }
 
+static NSArray<UIWindow *> *PBAllWindows(void) {
+    NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) {
+                for (UIWindow *w in ((UIWindowScene *)sc).windows) [out addObject:w];
+            }
+        }
+    }
+    if (out.count == 0) {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [out addObjectsFromArray:[UIApplication sharedApplication].windows];
+        #pragma clang diagnostic pop
+    }
+    return out;
+}
+
 static void PBFindHostInWindows(UIView **outHost, UIViewController **outVC) {
-    for (UIWindow *win in [UIApplication sharedApplication].windows) {
+    for (UIWindow *win in PBAllWindows()) {
         if (!win) continue;
         UIView *tv = PBFindProminentTimeViewInHost(win);
         if (!tv) continue;
@@ -679,11 +697,11 @@ static UIViewController *PBFindEditorRootVCFromAny(UIViewController *vc) {
     if (!vc) return nil;
     NSString *cn = NSStringFromClass([vc class]) ?: @"";
     if (PBStringHasAny(cn, @[@"PREditorRootViewController"])) return vc;
-    id p = vc.parentViewController;
+    UIViewController *p = vc.parentViewController;
     int guard = 0;
     while (p && guard++ < 8) {
         if (PBStringHasAny(NSStringFromClass([p class]), @[@"PREditorRootViewController"])) return p;
-        p = p.parentViewController;
+        p = ((UIViewController *)p).parentViewController;
     }
     return nil;
 }
