@@ -1,10 +1,10 @@
 #!/bin/sh
-# LockTime v198 postinst（回退 189 原生链路 + 原生框拉长短 + 安全原子安装）
+# LockTime v199 postinst（回退 189 原生链路 + 原生框拉长短 + 安全原子安装）
 # 铁律：
 #  1) 绝不 cp -f 原地覆盖运行中的 dylib（192 曾因此把 SpringBoard mmap 页写坏触发 SIGBUS，留下安全模式文件）。
 #     统一先 cp 到同目录临时文件，chmod 后再 mv -f 原子替换目录项。
 #  2) 不在 postinst 里 killall / 强杀 SpringBoard，由用户安装后正常注销一次加载新 dylib。
-#  3) 清理 191~195 遗留在 TweakInject 的 LockTimePB.dylib/.plist 运行时副本（rm 仅 unlink 目录项，不破坏旧进程已映射 inode）。
+#  3) LockTimePB.dylib/.plist 与主 dylib 一样走原子复制，只重启 PosterBoard 不碰 SpringBoard。
 
 JBROOT=""
 for c in /var/jb ""; do
@@ -41,21 +41,23 @@ if [ -d "$DL" ]; then
     chmod 0755 "$DL/LockTime.dylib" 2>/dev/null || true
     chmod 0644 "$DL/LockTime.plist" 2>/dev/null || true
     chmod 0644 "$DL/axs66.otf" 2>/dev/null || true
+    chmod 0755 "$DL/LockTimePB.dylib" 2>/dev/null || true
+    chmod 0644 "$DL/LockTimePB.plist" 2>/dev/null || true
 
     mkdir -p "$TI" 2>/dev/null || true
     if [ -d "$TI" ]; then
         # 清理本包历次安装临时残留与合并进来的旧独立 BigTime 运行时副本
         rm -f "$TI/.LockTime.dylib.ltmp."* "$TI/.LockTime.plist.ltmp."* 2>/dev/null || true
         rm -f "$TI/BigTime.dylib" "$TI/BigTime.plist" 2>/dev/null || true
-        # 清理 191~195 postinst 拷入 TweakInject、不受 dpkg 清单管理的 PosterBoard 注入残留
-        # （v196 回退 189 单进程架构，只注入 SpringBoard，不再需要 LockTimePB 注入 PosterBoard）
-        rm -f "$TI/LockTimePB.dylib" "$TI/LockTimePB.plist" 2>/dev/null || true
+        # v199 恢复 PosterBoard 专用 dylib（原生编辑器在 PosterBoard 进程），与主 dylib 同步维护
         # 清理 $DL 下可能残留的 .dpkg-new/.dpkg-old 同名旧备份不影响注入（只保留 dpkg 正常管理）
 
         if [ ! "$DL" -ef "$TI" ]; then
             copy_atomic "$DL/LockTime.dylib" "$TI/LockTime.dylib" 0755
             copy_atomic "$DL/LockTime.plist" "$TI/LockTime.plist" 0644
             copy_atomic "$DL/axs66.otf" "$TI/axs66.otf" 0644
+            copy_atomic "$DL/LockTimePB.dylib" "$TI/LockTimePB.dylib" 0755
+            copy_atomic "$DL/LockTimePB.plist" "$TI/LockTimePB.plist" 0644
         fi
     fi
 fi
@@ -84,7 +86,7 @@ fi
 
 # 单例锁旧文件清理 + 运行标记/日志/偏好文件属主与可写权限修复（防 mobile 身份 SpringBoard 写不进）
 rm -f /var/mobile/Library/LockTime.singleton.lock 2>/dev/null || true
-for f in /var/mobile/LockTime.ctor /var/mobile/LockTime.log /var/mobile/LockTime.artwork.log; do
+for f in /var/mobile/LockTime.ctor /var/mobile/LockTime.log /var/mobile/LockTime.artwork.log /var/mobile/LockTimePB.ctor /var/mobile/LockTimePB.singleton.lock; do
     if [ -e "$f" ]; then
         chown mobile:mobile "$f" 2>/dev/null || chown 501:501 "$f" 2>/dev/null || true
         chmod 0666 "$f" 2>/dev/null || true
@@ -93,7 +95,7 @@ done
 PREFS_PLIST="/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist"
 if [ -e "$PREFS_PLIST" ]; then
     chown mobile:mobile "$PREFS_PLIST" 2>/dev/null || chown 501:501 "$PREFS_PLIST" 2>/dev/null || true
-    chmod 0644 "$PREFS_PLIST" 2>/dev/null || true
+    chmod 0666 "$PREFS_PLIST" 2>/dev/null || true
 fi
 
 FONT_DIR="/var/mobile/LockTime/Fonts"
@@ -117,8 +119,8 @@ for src in "$DL/axs66.otf" \
 done
 
 {
-    echo "===== LockTime v198 postinst $(date) ====="
-    echo "POSTINST v198: atomic-copy done, no SB kill; JBROOT=[$JBROOT] EKSAFE: $EK_STATE"
+    echo "===== LockTime v199 postinst $(date) ====="
+    echo "POSTINST v199: atomic-copy done (SB+PB), PB restart only; JBROOT=[$JBROOT] EKSAFE: $EK_STATE"
     ls -ld "$JBROOT/Library/MobileSubstrate/DynamicLibraries" "$JBROOT/usr/lib/TweakInject" "$JBROOT/usr/lib/ellekit" 2>&1 || true
     ls -la "$TI" 2>&1 | head -60 || true
     for p in "$DL/LockTime.dylib" \
@@ -141,5 +143,15 @@ done
 } >> /var/mobile/LockTime.install.log 2>/dev/null || true
 chown mobile:mobile /var/mobile/LockTime.install.log 2>/dev/null || true
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
+
+
+# 仅重启 PosterBoard（非 SpringBoard）使新版 LockTimePB.dylib 在下一次进入编辑器时被加载
+PB_KA=""
+for k in "$JBROOT/usr/bin/killall" "$JBROOT/bin/killall" /usr/bin/killall /var/jb/usr/bin/killall; do
+    if [ -x "$k" ]; then PB_KA="$k"; break; fi
+done
+if [ -n "$PB_KA" ]; then
+    "$PB_KA" -9 PosterBoard >/dev/null 2>&1 || true
+fi
 
 exit 0

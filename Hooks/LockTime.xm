@@ -2650,7 +2650,7 @@ static void relinkIfNeeded(void) {
 // ===================== BigTime 时间渲染（applyStyles 与回缩动画共用） =====================
 // 用指定 HGHT 轴与顶部 Y 渲染时间 label；宽度/粗细/字号/水平中心/颜色/容器宽用 gBT* 缓存。
 // 回缩动画每帧只改 axis/topY，其余参数保持不变——即“只收缩垂直长度，宽度/粗细/字号不动”。
-// ===================== v198 LTClockPreview：编辑期时钟提升预览层坐标补偿 =====================
+// ===================== v199 LTClockPreview：编辑期时钟提升预览层坐标补偿 =====================
 static BOOL gLTClockPreviewLifted = NO;
 static CGFloat gLTClockLiftDX = 0.0;
 static CGFloat gLTClockLiftDY = 0.0;
@@ -6204,7 +6204,7 @@ static BOOL LTClassObjMatches(Class cls, BOOL isEditorPicker, BOOL isStrictFontP
                     strstr(cn, "ContentStylePicker") || strstr(cn, "ColorPickerComponent")) return YES;
             }
             if (isEditorPicker) {
-                // v198：只把字体/颜色/样式面板视为编辑面板；PREditor/CSPosterSwitcher 属于壁纸图库与预览页，绝不命中
+                // v199：只把字体/颜色/样式面板视为编辑面板；PREditor/CSPosterSwitcher 属于壁纸图库与预览页，绝不命中
                 if (strstr(cn, "FontAndColorPicker") || strstr(cn, "FontAndContentStylePicker") ||
                     strstr(cn, "ContentStylePicker") || strstr(cn, "ColorPickerComponent")) {
                     return YES;
@@ -6760,7 +6760,7 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
             if (!gLTPanActive) return;
             gLTPanActive = NO;
             gLTPanUntil = now + 4.0;
-            // v198：取消可回滚，所以拖动结束只暂存内存 HGHT 并标 dirty，统一在「完成」/正常退出时写盘
+            // v199：取消可回滚，所以拖动结束只暂存内存 HGHT 并标 dirty，统一在「完成」/正常退出时写盘
             gLTPersistOnExitDirty = YES;
             gBTBaseAxis = gShrinkTargetAxis;
             LTRectOverlaySync(NO);
@@ -7066,7 +7066,7 @@ static BOOL LTComputeBoxCornerAndStretch(UIWindow *overlayWindow, CGFloat *outMa
     return NO;
 }
 
-// ===================== v198 LTClockPreview*：编辑期提升时钟到 overlay 顶层 + 隐藏原生短时钟 =====================
+// ===================== v199 LTClockPreview*：编辑期提升时钟到 overlay 顶层 + 隐藏原生短时钟 =====================
 static __weak UIView *gLTClockPreviewOrigSuper = nil;
 static NSUInteger gLTClockPreviewOrigIndex = 0;
 static NSHashTable *gLTClockPreviewHiddenViews = nil;   // weakObjectsHashTable：只收“原本未隐藏、被我们临时 hidden”的原生视图
@@ -7133,7 +7133,7 @@ static BOOL LTClockPreviewMatchesNativeClock(UIView *v) {
     return NO;
 }
 
-// ===================== v198：严格原生时间编辑态判定 + 预览卡片拉长时间渲染 =====================
+// ===================== v199：严格原生时间编辑态判定 + 预览卡片拉长时间渲染 =====================
 static BOOL LTViewChainVisibleForClock(UIView *v) {
     while (v) {
         if (v.hidden || v.alpha < 0.05 || v.layer.opacity < 0.05) return NO;
@@ -7159,7 +7159,7 @@ static void LTCollectVisibleNativeTimeViews(NSMutableArray *outViews, NSMutableA
             UIView *v = [stack lastObject]; [stack removeLastObject];
             if (!v) continue;
             if (v == gContainer || (gContainer && [v isDescendantOfView:gContainer])) continue; // 自有容器整棵跳过
-            if (v != w && LTClockPreviewIsOwnView(v)) continue;
+            if (v != w && ((gLTCardPreviewWindow && [v isDescendantOfView:gLTCardPreviewWindow]) || (gLTOverlayWindow && [v isDescendantOfView:gLTOverlayWindow]))) continue;
             NSString *cn = [[NSString stringWithUTF8String:class_getName([v class])] lowercaseString] ?: @"";
             BOOL isPTV = ([cn containsString:@"prominenttimeview"]);
             BOOL isTimeLbl = (!isPTV && LTClockPreviewTextMatchesHHmm(LTClockPreviewLabelTextSafe(v)));
@@ -7200,6 +7200,8 @@ static void LTCollectVisibleNativeTimeViews(NSMutableArray *outViews, NSMutableA
 // 真实锁屏与普通壁纸预览页里，原生全尺寸 PTV 要么被 hook 设为 hidden=YES，要么在卡片里被缩小(scale~0.48/0.70)；
 // 只有点「自定义」出现原生时间框的编辑页面上，原生时间行才是「全尺寸(高约100pt,宽~272pt)且链条可见」的。
 static BOOL LTTimeBoxEditStateActive(BOOL includePanels) {
+    (void)includePanels;
+    return NO; // v199: 原生样式/时间框编辑器位于 PosterBoard 进程，由 LockTimePB 直接接管；SB 不做原生编辑会话
     @try {
         if (includePanels && LTScanVisibleNativeEditor(NO)) return YES;
         NSMutableArray *tvs = [NSMutableArray array];
@@ -7306,7 +7308,7 @@ static void LTUpdateCardPreviews(void) {
             NSTimeInterval nowD = [[NSDate date] timeIntervalSince1970];
             if (nowD - sLastEmptyDiag > 25.0 && gLTPreEditorRootVC != nil) {
                 sLastEmptyDiag = nowD;
-                writeLog([NSString stringWithFormat:@"[LTCardPreview] v198 当前预览页未找到活的原生时间锚点（卡片时间可能由快照图层渲染）：收集锚点总数=%lu", (unsigned long)rects.count]);
+                writeLog([NSString stringWithFormat:@"[LTCardPreview] v199 当前预览页未找到活的原生时间锚点（卡片时间可能由快照图层渲染）：收集锚点总数=%lu", (unsigned long)rects.count]);
             }
             return;
         }
@@ -7416,7 +7418,7 @@ static void LTUpdateCardPreviews(void) {
         if (used != sLastCardCount || now - sLastCardLog > 15.0) {
             sLastCardCount = used;
             sLastCardLog = now;
-            writeLog([NSString stringWithFormat:@"[LTCardPreview] v198 预览卡片拉长时间渲染中：卡片数=%lu HGHT=%.0f", (unsigned long)used, gBTBaseAxis]);
+            writeLog([NSString stringWithFormat:@"[LTCardPreview] v199 预览卡片拉长时间渲染中：卡片数=%lu HGHT=%.0f", (unsigned long)used, gBTBaseAxis]);
         }
     } @catch (__unused NSException *e) {}
 }
@@ -7469,7 +7471,7 @@ static void LTClockPreviewComputeOffsets(UIView *host) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - sLastOffLog > 2.5) {
         sLastOffLog = now;
-        writeLog([NSString stringWithFormat:@"[LTClockPreview] v198 原生位置补偿 got=%d DX=%.2f DY=%.2f glyphTop=%.2f centerX=%.2f",
+        writeLog([NSString stringWithFormat:@"[LTClockPreview] v199 原生位置补偿 got=%d DX=%.2f DY=%.2f glyphTop=%.2f centerX=%.2f",
                   got ? 1 : 0, gLTClockLiftDX, gLTClockLiftDY, glyphTopHostY, nativeCX]);
     }
 }
@@ -7552,7 +7554,7 @@ static void LTClockPreviewLiftToOverlay(void) {
             origSuper = gLTClockPreviewOrigSuper ?: gContainer;
         }
 
-        // v198：补偿直接按原生时间视图/时间框在宿主中的实际位置计算，出现在原生时间位置上面
+        // v199：补偿直接按原生时间视图/时间框在宿主中的实际位置计算，出现在原生时间位置上面
         LTClockPreviewComputeOffsets(host);
 
         BOOL moved = (gHourLabel.superview != host);
@@ -7728,7 +7730,7 @@ static void LTEnterNativeEditSession(NSString *reason) {
     if (!gLTNativeEditActive) {
         if (now < gLTManualExitUntil) return;
         if (!LTTimeBoxEditStateActive(YES)) {
-            writeLog([NSString stringWithFormat:@"[LTClockPreview] v198 拦截非时间框编辑页进入请求(%@)", reason ?: @""]);
+            writeLog([NSString stringWithFormat:@"[LTClockPreview] v199 拦截非时间框编辑页进入请求(%@)", reason ?: @""]);
             return;
         }
     }
@@ -7747,7 +7749,7 @@ static void LTEnterNativeEditSession(NSString *reason) {
         gAltWeightCur = 0.0;
         gLTPersistOnExitDirty = NO;
         gLTStyleChangedThisSession = NO;
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，原生位置预览+原生框拉长短 v198）", reason ?: @""]);
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，原生位置预览+原生框拉长短 v199）", reason ?: @""]);
         LTApplyNativeWeightAndColor(nil, nil, @"enter-poll");
     }
     gLTClockPreviewGoneSince = 0.0;
@@ -7802,7 +7804,7 @@ static void LTNativeEditTick(void) {
                 // 退出条件：原生时间框/字体面板消失超过0.6s（覆盖点「完成」无按钮命中兜底，且远小于用户要求的4s上限；锁屏直接离开也在0.6~4s内结束）
                 BOOL goneExit = (gLTClockPreviewGoneSince > 0.0 && (now - gLTClockPreviewGoneSince >= 0.6));
                 if (goneExit && !gLTPanActive) {
-                    writeLog([NSString stringWithFormat:@"[LTClockPreview] v198 原生编辑界面已消失，自动结束会话并把时钟放回原容器"]);
+                    writeLog([NSString stringWithFormat:@"[LTClockPreview] v199 原生编辑界面已消失，自动结束会话并把时钟放回原容器"]);
                     LTExitNativeEditSession(@"editor-gone-auto");
                 }
             } else {
@@ -7849,7 +7851,7 @@ static void LTHookAppSendAction(id self, SEL _cmd, SEL action, id target, id sen
         CGRect sr = [sv convertRect:sv.bounds toView:nil];
         if (sr.origin.y > 170.0 || sr.size.height > 110.0 || sr.size.height < 10.0) return;
 
-        writeLog([NSString stringWithFormat:@"[LTClockPreview] v198 捕获编辑页按钮点击：%@ sel=%@ frame=%@",
+        writeLog([NSString stringWithFormat:@"[LTClockPreview] v199 捕获编辑页按钮点击：%@ sel=%@ frame=%@",
                   title, NSStringFromSelector(action), NSStringFromCGRect(sr)]);
         gLTExitIsCancel = isCancel;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -7888,7 +7890,7 @@ static void LTSwizzleMethodWithIMP(Class cls, SEL sel, IMP newImp, IMP *outOrig)
 static void LTHookVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (sOrigVCViewWillAppear) ((void (*)(id, SEL, BOOL))sOrigVCViewWillAppear)(self, _cmd, animated);
     @try {
-        // v198：不再凭 VC 类名直接进入会话，统一交给 0.3s tick 用原生时间框状态判定
+        // v199：不再凭 VC 类名直接进入会话，统一交给 0.3s tick 用原生时间框状态判定
         if (LTClassObjMatches([self class], NO, YES)) {
             gLTLastEditorSeenAt = [[NSDate date] timeIntervalSince1970];
         }
@@ -8043,7 +8045,7 @@ static void LTAttachNativeEditIntegration(void) {
             sSelTextColor = NSSelectorFromString(@"textColor");
 
             LTSwizzleMethodWithIMP([UIApplication class], @selector(sendAction:to:from:forEvent:), (IMP)LTHookAppSendAction, &sOrigAppSendAction);
-            writeLog([NSString stringWithFormat:@"[LTClockPreview] v198 UIApplication sendAction hook=%d", sOrigAppSendAction != NULL]);
+            writeLog([NSString stringWithFormat:@"[LTClockPreview] v199 UIApplication sendAction hook=%d", sOrigAppSendAction != NULL]);
 
             Class vcCls = [UIViewController class];
             LTSwizzleMethodWithIMP(vcCls, @selector(viewWillAppear:), (IMP)LTHookVCViewWillAppear, &sOrigVCViewWillAppear);
@@ -9459,7 +9461,7 @@ static int ltAcquireSingletonLock(void) {
 __attribute__((constructor(101)))
 static void ltPosixEarlyMarker(void) {
     char buf[256];
-    int n = snprintf(buf, sizeof(buf), "version=v198\nstage=posix-early-constructor\npid=%d\n", (int)getpid());
+    int n = snprintf(buf, sizeof(buf), "version=v199\nstage=posix-early-constructor\npid=%d\n", (int)getpid());
     if (n > 0) {
         int fd = open("/var/mobile/LockTime.ctor", O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (fd >= 0) {
@@ -9469,7 +9471,7 @@ static void ltPosixEarlyMarker(void) {
             chmod("/var/mobile/LockTime.ctor", 0666);
         }
         char lbuf[256];
-        int ln = snprintf(lbuf, sizeof(lbuf), "v198 posix-early-constructor pid=%d uid=%d dylib dlopen OK\n", (int)getpid(), (int)getuid());
+        int ln = snprintf(lbuf, sizeof(lbuf), "v199 posix-early-constructor pid=%d uid=%d dylib dlopen OK\n", (int)getpid(), (int)getuid());
         if (ln > 0) {
             int lfd = open("/var/mobile/LockTime.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
             if (lfd >= 0) {
@@ -9495,7 +9497,7 @@ static void ltPosixEarlyMarker(void) {
             selfPath = [NSString stringWithUTF8String:info.dli_fname];
         }
         NSString *mark = [NSString stringWithFormat:
-            @"version=v198\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            @"version=v199\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
             [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
         [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chmod("/var/mobile/LockTime.ctor", 0666);
@@ -9506,7 +9508,7 @@ static void ltPosixEarlyMarker(void) {
         // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    writeLog(@"LockTime v198 已加载（时间1/时间2 合并版，iOS17 nathanlr rootless，LTClockPreview+CardPreview）");
+    writeLog(@"LockTime v199 已加载（时间1/时间2 合并版，iOS17 nathanlr rootless，LTClockPreview+CardPreview）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); LTAttachNativeEditIntegration(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
