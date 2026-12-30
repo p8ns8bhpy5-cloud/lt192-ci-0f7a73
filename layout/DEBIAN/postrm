@@ -12,7 +12,6 @@ case "$1" in
         # 2) 单例锁 / 注入标记 / 运行日志 / 安装日志（时间1/时间2 合并版固定路径）
         rm -f /var/mobile/Library/LockTime.singleton.lock
         rm -f /var/mobile/LockTime.ctor
-        rm -f /var/mobile/LockTimePB.ctor
         rm -f /var/mobile/LockTime.log
         rm -f /var/mobile/LockTime.artwork.log
         rm -f /var/mobile/LockTime.install.log

@@ -33,7 +33,7 @@ jobs:
 
       - id: bump
         run: |
-          VERSION="1.2.0-199"
+          VERSION="1.2.0-200"
           sed -i '' "s/^Version: .*/Version: ${VERSION}/" control
           # 同步面板 bundle 版本，供顶部品牌卡片版本胶囊显示真实构建号
           sed -i '' "s|<string>1.2.0-1</string>|<string>${VERSION}</string>|" LockTimePrefs/Resources/Info.plist
