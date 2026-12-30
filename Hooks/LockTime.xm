@@ -23,6 +23,8 @@
 #import <unistd.h>
 #import <sys/file.h>
 #import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <signal.h>
 #import <errno.h>
 // 不依赖 CydiaSubstrate：Makefile 设置 LOGOS_DEFAULT_GENERATOR=internal，
 // Logos 用 method_setImplementation 纯 runtime 生成 hook（自带 register_hook），
@@ -33,6 +35,9 @@
 
 // ===================== 常量 =====================
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist";
+static NSString *const kPBPBStatePath = @"/var/mobile/Library/LockTime.pbstate.plist";
+static NSString *const kSBPBStatePath = @"/var/mobile/Library/LockTime.sbstate.plist";
+static CFStringRef const kPBPBStateDarwin = CFSTR("com.xiaoyu.locktime.pbstate");
 static NSString *const kLogPath   = @"/var/mobile/LockTime.log";
 static NSString *const kArtworkLogPath = @"/var/mobile/LockTime.artwork.log";
 static NSString *const kFontsDir  = @"/var/mobile/LockTime/Fonts";
@@ -2654,6 +2659,10 @@ static void relinkIfNeeded(void) {
 static BOOL gLTClockPreviewLifted = NO;
 static CGFloat gLTClockLiftDX = 0.0;
 static CGFloat gLTClockLiftDY = 0.0;
+static CGRect gLTPBBoxRect = CGRectZero;
+static BOOL gLTPBBoxValid = NO;
+static CGFloat gLTPBWindowLevel = 0.0;
+static NSInteger gLTPBBaseActionSeq = 0;
 
 static void BTApplyTimeLayout(CGFloat axis, CGFloat topY) {
     if (!gHourLabel || !gContainer) return;
@@ -6169,7 +6178,7 @@ static SEL sSelTextColor = NULL;
 static SEL sSelTitleStyleCfg = NULL;
 
 static void startTimerIfNeeded(void);
-static void LTEnterNativeEditSession(NSString *reason);
+static void LTEnterNativeEditSession(NSString *reason, NSDictionary *st);
 static void LTExitNativeEditSession(NSString *reason);
 static void LTNativeEditTick(void);
 static void LTRectOverlayHide(void);
@@ -6705,7 +6714,7 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
     @try {
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (gr.state == UIGestureRecognizerStateBegan) {
-            if (!gLTNativeEditActive) LTEnterNativeEditSession(@"handle-pan-began");
+            if (!gLTNativeEditActive) return;   // 把手只在 PB 时间框会话激活时可命中
             gLTNativeEditActive = YES;
             gShrinkEnabled = NO;
             gShrinkAnimating = NO;
@@ -6743,9 +6752,7 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
             if (!gLTPanActive) return;
             gLTPanActive = NO;
             gLTPanUntil = now + 4.0;
-            gLTPersistOnExitDirty = YES;
-            LTPersistNativeParams([NSString stringWithFormat:@"handle-pan-end-%ld", (long)gr.state]);
-            LTRectOverlaySync(NO);
+            gLTPersistOnExitDirty = YES;   // 201：拖动结束只标记脏标记，点「完成」/退出时再写盘
         }
     } @catch (__unused NSException *e) {
         writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 把手 pan 异常：%@", e]);
@@ -7013,44 +7020,61 @@ static void LTDiscoverNativeTitleBox(id preEditorVC, UIWindow *overlayWindow) {
     }
 }
 
+static void LTPBWriteSBState(BOOL previewOn, CGFloat reticleBottom) {
+    static NSTimeInterval sLastW = 0.0;
+    static CGFloat sLastH = -1.0, sLastB = -1.0;
+    static BOOL sLastP = NO;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    BOOL changed = (previewOn != sLastP || fabs(gBTBaseAxis - sLastH) >= 0.5 || fabs(reticleBottom - sLastB) >= 0.5);
+    if (!changed && now - sLastW < 0.35) return;
+    if (changed && now - sLastW < 0.045) return;
+    sLastW = now; sLastH = gBTBaseAxis; sLastB = reticleBottom; sLastP = previewOn;
+    @try {
+        NSDictionary *d = @{ @"hght": @(gBTBaseAxis), @"reticleBottom": @(reticleBottom),
+                             @"previewOn": @(previewOn), @"ping": @(now) };
+        [d writeToFile:kSBPBStatePath atomically:YES];
+        chmod(kSBPBStatePath.UTF8String, 0666);
+    } @catch (__unused NSException *e) {}
+}
+
 static BOOL LTComputeBoxCornerAndStretch(UIWindow *overlayWindow, CGFloat *outMaxX, CGFloat *outMaxY) {
     CGFloat inkBotY = 166.0;
     @try {
-        if (gHourLabel) {
+        if (gHourLabel && gLTClockPreviewLifted) {
             BTTimeLabel *tl = [gHourLabel isKindOfClass:[BTTimeLabel class]] ? (BTTimeLabel *)gHourLabel : nil;
             CGFloat yLocal = (tl && tl.btTopInBounds > 0.0) ? tl.btTopInBounds : (gBTSize * 0.04);
             CGFloat gh = (gBTLastGlyphH > 10.0) ? gBTLastGlyphH : (tl.btFont ? BTMeasureGlyphHeight(tl.btFont) : 70.0);
             CGPoint pTop = [gHourLabel convertPoint:CGPointMake(0.0, yLocal) toView:overlayWindow];
             CGPoint pBot = [gHourLabel convertPoint:CGPointMake(0.0, yLocal + gh) toView:overlayWindow];
-            if (pBot.y - pTop.y >= 20.0 && pBot.y - pTop.y <= 520.0 && pTop.y >= 0.0 && pTop.y <= 400.0) {
+            if (pBot.y - pTop.y >= 20.0 && pBot.y - pTop.y <= 520.0) {
                 inkBotY = pBot.y;
             }
         }
     } @catch (__unused NSException *e) {}
 
-    UIView *nb = gLTNativeTitleBox;
-    if (nb && gLTNativeTitleBoxHasOrig && nb.superview && nb.window && !nb.hidden) {
-        CGFloat targetBotWinY = inkBotY + 10.0;
-        CGPoint botInSuper = [nb.superview convertPoint:CGPointMake(0.0, targetBotWinY) fromView:overlayWindow];
-        CGFloat newH = botInSuper.y - gLTNativeTitleBoxOrigFrame.origin.y;
-        LTApplyNativeBoxHeightToView(nb, newH);
-        CGPoint brWin = [nb convertPoint:CGPointMake(nb.bounds.size.width, nb.bounds.size.height) toView:overlayWindow];
-        *outMaxX = brWin.x;
-        *outMaxY = brWin.y;
-        return YES;
+    if (gLTPBBoxValid && overlayWindow) {
+        UIView *host = overlayWindow.rootViewController.view ?: (UIView *)overlayWindow;
+        CGRect boxHost = [host convertRect:gLTPBBoxRect fromView:nil];
+        if (boxHost.size.width > 0.0 && isfinite(boxHost.origin.x) && isfinite(boxHost.origin.y)) {
+            *outMaxX = CGRectGetMaxX(boxHost);
+            *outMaxY = inkBotY + 10.0;
+            CGPoint botScreen = [overlayWindow convertPoint:CGPointMake(*outMaxX, *outMaxY) toWindow:nil];
+            CGFloat targetBottom = isfinite(botScreen.y) ? botScreen.y : *outMaxY;
+            LTPBWriteSBState(YES, targetBottom);
+            return YES;
+        }
     }
-    CGFloat scrW = overlayWindow.bounds.size.width;
-    if (scrW < 100.0) scrW = 320.0;
-    *outMaxX = scrW - 17.0;
-    *outMaxY = inkBotY + 10.0;
+    LTPBWriteSBState(NO, 0.0);
     return NO;
 }
 
-// ===================== v197 LTClockPreview*：编辑期提升时钟到 overlay 顶层 + 隐藏原生短时钟 =====================
-static __weak UIView *gLTClockPreviewOrigSuper = nil;
+// ===================== v201 LTClockPreview：基于 v197 修正为「PB 原生时间框句柄真实可见」门控 =====================
+static UIView *gLTClockPreviewOrigSuper = nil;   // strong 持有：编辑期间原父容器不释放，退出准确归位
 static NSUInteger gLTClockPreviewOrigIndex = 0;
-static NSHashTable *gLTClockPreviewHiddenViews = nil;   // weakObjectsHashTable：只收“原本未隐藏、被我们临时 hidden”的原生视图
-static NSTimeInterval gLTClockPreviewGoneSince = 0.0;
+static NSHashTable *gLTClockPreviewHiddenViews = nil;
+static NSDictionary *gLTPBCachedState = nil;
+static NSTimeInterval gLTPBLastReadAt = 0.0;
+static BOOL gLTPBLastRawActive = NO;
 
 static BOOL LTClockPreviewIsOwnView(UIView *v) {
     if (!v) return YES;
@@ -7063,39 +7087,44 @@ static BOOL LTClockPreviewIsOwnView(UIView *v) {
     return NO;
 }
 
-// 条件1：类名包含 clock / timeview / timelabel；条件2：时间文本正则（两道兜底，满足其一且非插件自有视图即命中）
+// SB 侧只隐藏锁屏自身的 CSProminentTimeView（绝不匹配 HH:mm 文本或通用 Label，避免隐藏卡片封面时间）
 static BOOL LTClockPreviewMatchesNativeClock(UIView *v) {
     if (!v || LTClockPreviewIsOwnView(v)) return NO;
     @try {
-        NSString *cn = [[NSString stringWithUTF8String:class_getName([v class])] lowercaseString] ?: @"";
-        BOOL clsHit = ([cn containsString:@"clock"] || [cn containsString:@"timeview"] || [cn containsString:@"timelabel"]);
-        if (clsHit) return YES;
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        return [cn containsString:@"ProminentTimeView"];
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
 
-        NSString *txt = nil;
-        if ([v isKindOfClass:[UILabel class]]) {
-            txt = ((UILabel *)v).text;
-        } else if ([v respondsToSelector:NSSelectorFromString(@"text")]) {
-            Method tm = class_getInstanceMethod([v class], NSSelectorFromString(@"text"));
-            char rt[8] = {0};
-            if (tm) method_getReturnType(tm, rt, sizeof(rt));
-            if (tm && rt[0] == '@') {
-                id tv = ((id (*)(id, SEL))objc_msgSend)(v, NSSelectorFromString(@"text"));
-                if ([tv isKindOfClass:[NSString class]]) txt = (NSString *)tv;
-            }
-        }
-        if (txt.length > 0 && txt.length <= 12) {
-            // 去掉普通空格/窄空格/不间断空格后匹配 HH:mm（如 "10:10"）
-            NSString *norm = [txt stringByReplacingOccurrencesOfString:@" " withString:@""];
-            norm = [norm stringByReplacingOccurrencesOfString:@"\u00A0" withString:@""];
-            norm = [norm stringByReplacingOccurrencesOfString:@"\u202F" withString:@""];
-            static NSRegularExpression *re = nil;
-            static dispatch_once_t onceToken;
-            dispatch_once(&onceToken, ^{
-                re = [NSRegularExpression regularExpressionWithPattern:@"^([01]?[0-9]|2[0-3])[:：][0-5][0-9]$" options:0 error:nil];
-            });
-            NSRange r = NSMakeRange(0, norm.length);
-            if ([re firstMatchInString:norm options:0 range:r]) return YES;
-        }
+static NSDictionary *LTPBReadStateCached(BOOL force) {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (!force && now - gLTPBLastReadAt < 0.08) return gLTPBCachedState;
+    gLTPBLastReadAt = now;
+    @try {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:kPBPBStatePath];
+        gLTPBCachedState = [d isKindOfClass:[NSDictionary class]] ? d : nil;
+    } @catch (__unused NSException *e) { gLTPBCachedState = nil; }
+    return gLTPBCachedState;
+}
+
+// 唯一门控：PosterBoard 进程内真实原生时间框可见（gLTNativeTitleBox 由 PB 采集上报为框矩形）且 PB 心跳新鲜。
+// 不再用 PREditor 类名 / gLTNativeEditActive 当入口，也不在相册卡片/双卡预览层误判为真。
+static BOOL LTPBStateGateActive(NSDictionary *st) {
+    if (!st || ![st isKindOfClass:[NSDictionary class]]) return NO;
+    @try {
+        if (![st[@"active"] boolValue]) return NO;
+        if (![[st[@"version"] description] isEqualToString:@"v201"]) return NO;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        NSTimeInterval ping = [st[@"ping"] doubleValue];
+        if (ping <= 0.0 || now - ping > 1.5 || now - ping < -5.0) return NO;
+        CGFloat bx = [st[@"boxX"] doubleValue], by = [st[@"boxY"] doubleValue];
+        CGFloat bw = [st[@"boxW"] doubleValue], bh = [st[@"boxH"] doubleValue];
+        if (!isfinite(bx) || !isfinite(by) || !isfinite(bw) || !isfinite(bh)) return NO;
+        if (bw < 170.0 || bw > 312.0 || bh < 34.0 || bh > 560.0) return NO;
+        if (by < -20.0 || by > 430.0) return NO;
+        if (bx < -30.0 || bx > 60.0 || fabs((bx + bw * 0.5) - 160.0) > 45.0) return NO;
+        return YES;
     } @catch (__unused NSException *e) {}
     return NO;
 }
@@ -7107,10 +7136,9 @@ static void LTClockPreviewHideNativeClocks(void) {
     }
     @try {
         if (!gLTClockPreviewHiddenViews) gLTClockPreviewHiddenViews = [NSHashTable weakObjectsHashTable];
+        NSUInteger hidNow = 0;
         for (UIWindow *w in LTVisibleSceneWindows()) {
             if (!w || w == gLTOverlayWindow) continue;
-            const char *wcn = class_getName([w class]);
-            if (wcn && strstr(wcn, "Keyboard")) continue;
             NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
             NSInteger budget = 0;
             while (stack.count && budget++ < 1200) {
@@ -7119,15 +7147,19 @@ static void LTClockPreviewHideNativeClocks(void) {
                 if (!v) continue;
                 if (gContainer && v == gContainer) continue;
                 if (gLTClockPreviewLifted || gLTNativeEditActive) {
-                    if (LTClockPreviewMatchesNativeClock(v)) {
-                        if (!v.hidden && ![gLTClockPreviewHiddenViews containsObject:v]) {
-                            v.hidden = YES;
-                            [gLTClockPreviewHiddenViews addObject:v];
-                        }
+                    if (LTClockPreviewMatchesNativeClock(v) && !v.hidden && ![gLTClockPreviewHiddenViews containsObject:v]) {
+                        v.hidden = YES;
+                        [gLTClockPreviewHiddenViews addObject:v];
+                        hidNow++;
                     }
                 }
-                [stack addObjectsFromArray:v.subviews];
+                if (!LTClockPreviewMatchesNativeClock(v)) {
+                    [stack addObjectsFromArray:v.subviews];
+                }
             }
+        }
+        if (hidNow > 0) {
+            writeLog([NSString stringWithFormat:@"201 隐藏编辑层原生时钟（SB侧隐藏 %lu 个视图，作用域仅 ProminentTimeView）", (unsigned long)hidNow]);
         }
     } @catch (__unused NSException *e) {}
 }
@@ -7147,60 +7179,87 @@ static void LTClockPreviewRestoreNativeClocks(void) {
         }
         [gLTClockPreviewHiddenViews removeAllObjects];
         if (cnt > 0) {
-            writeLog([NSString stringWithFormat:@"[LTClockPreview] 退出恢复原生短时钟显示，共恢复 %lu 个视图", (unsigned long)cnt]);
+            writeLog([NSString stringWithFormat:@"201 恢复SB侧原生时钟显示（共恢复 %lu 个视图）", (unsigned long)cnt]);
         }
     } @catch (__unused NSException *e) {}
 }
 
-// 将 gHourLabel 从原容器（CSProminentDisplayView 链下的 gContainer）临时提升到 overlay window 顶层，
-// 并记录「容器→宿主」平移补偿 gLTClockLiftDX/DY。
+// 计算 DX/DY：以 PB 上报的原生时间框矩形为准（屏幕/窗口坐标 -> overlay host 坐标），
+// 使 gHourLabel 水平中心对齐框中心、字形视觉顶对齐框顶部；后续 BTApplyTimeLayout 只改 HGHT，frame.y 不动。
+static BOOL LTClockPreviewComputeLiftOffset(UIView *host) {
+    if (!gLTPBBoxValid || !host) return NO;
+    @try {
+        CGRect boxHost = [host convertRect:gLTPBBoxRect fromView:nil];
+        if (!isfinite(boxHost.origin.x) || !isfinite(boxHost.origin.y) || !isfinite(boxHost.size.width)) return NO;
+        if (boxHost.size.width < 170.0 || boxHost.size.width > 312.0 || boxHost.origin.y < -10.0 || boxHost.origin.y > 400.0) return NO;
+        CGFloat containerW = gBTContainerW > 0.0 ? gBTContainerW : (gContainer ? gContainer.bounds.size.width : 320.0);
+        if (containerW <= 0.0) containerW = 320.0;
+        CGFloat labelX = gBTCenterX * containerW - containerW / 2.0;
+        CGFloat targetOriginX = boxHost.origin.x + boxHost.size.width / 2.0 - containerW / 2.0;
+        CGFloat dx = targetOriginX - labelX;
+        CGFloat glyphTopInset = gBTSize > 0.0 ? (gBTSize * 0.04) : 4.0;
+        CGFloat targetOriginY = boxHost.origin.y - glyphTopInset;
+        CGFloat dy = targetOriginY - gBTBaseTopY;
+        if (!isfinite(dx) || !isfinite(dy) || fabs(dx) > 600.0 || dy < -400.0 || dy > 400.0) return NO;
+        gLTClockLiftDX = dx;
+        gLTClockLiftDY = dy;
+        return YES;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
 static void LTClockPreviewLiftToOverlay(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ LTClockPreviewLiftToOverlay(); });
         return;
     }
     @try {
-        if (!gHourLabel || !gContainer || !gLTOverlayWindow) return;
+        if (!gLTPBBoxValid) return;
+        if (!gHourLabel || !gContainer) return;
+        if (!gLTOverlayWindow) LTRectEnsureOverlay();
+        if (!gLTOverlayWindow) return;
         UIView *host = gLTOverlayWindow.rootViewController.view;
         if (!host) return;
-        UIView *origSuper = gLTClockPreviewOrigSuper ?: gContainer;
 
+        // 执行顺序：先隐藏原生短时钟，再 lift 插件自绘时钟
+        LTClockPreviewHideNativeClocks();
+
+        if (!LTClockPreviewComputeLiftOffset(host)) {
+            writeLog([NSString stringWithFormat:@"[LTClockPreview] 201 框矩形异常拒绝lift: box=%@", NSStringFromCGRect(gLTPBBoxRect)]);
+            return;
+        }
+
+        UIView *origSuper = gLTClockPreviewOrigSuper ?: gContainer;
         if (!gLTClockPreviewLifted) {
             UIView *curSuper = gHourLabel.superview;
             gLTClockPreviewOrigSuper = curSuper ?: gContainer;
+            origSuper = gLTClockPreviewOrigSuper;
             if (curSuper) {
                 NSUInteger idx = [curSuper.subviews indexOfObject:gHourLabel];
                 gLTClockPreviewOrigIndex = (idx == NSNotFound) ? curSuper.subviews.count : idx;
             } else {
                 gLTClockPreviewOrigIndex = 0;
             }
-            origSuper = gLTClockPreviewOrigSuper ?: gContainer;
         }
-
-        // 计算容器 bounds 原点在宿主坐标中的位置作为平移补偿（容器坐标 + DX/DY = 宿主坐标）
-        if (origSuper && origSuper.window) {
-            CGPoint p0 = [origSuper convertPoint:CGPointZero toView:host];
-            if (isfinite(p0.x) && isfinite(p0.y) && fabs(p0.x) < 2000.0 && fabs(p0.y) < 2000.0) {
-                gLTClockLiftDX = p0.x;
-                gLTClockLiftDY = p0.y;
-            }
-        }
+        (void)origSuper;
 
         BOOL moved = (gHourLabel.superview != host);
         if (moved) {
-            [host addSubview:gHourLabel];   // addSubview 会跨父视图迁移并把视图放到 host 最顶层
-            if (gLTOverlayWindow.ltHandleView) [host bringSubviewToFront:gLTOverlayWindow.ltHandleView];
+            [host addSubview:gHourLabel];
         }
         gLTClockPreviewLifted = YES;
         gHourLabel.hidden = NO;
-        if (gHourLabel.alpha < 0.99) gHourLabel.alpha = 1.0;
+        gHourLabel.alpha = 1.0;
         gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
-
-        LTClockPreviewHideNativeClocks();
         BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
-        if (moved) {
-            writeLog([NSString stringWithFormat:@"[LTClockPreview] 时钟已提升到 overlay 顶层：DX=%.2f DY=%.2f hostFrame=%@",
-                      gLTClockLiftDX, gLTClockLiftDY, NSStringFromCGRect(gHourLabel.frame)]);
+        if (gLTOverlayWindow.ltHandleView) [host bringSubviewToFront:gLTOverlayWindow.ltHandleView];
+
+        static NSTimeInterval sLastLiftLog = 0.0;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (moved || now - sLastLiftLog > 2.0) {
+            sLastLiftLog = now;
+            writeLog([NSString stringWithFormat:@"201 时钟预览已提升到 overlay：home=%@ 补偿=(%.2f,%.2f) box=%@ hostFrame=%@",
+                      NSStringFromClass([gContainer class]), gLTClockLiftDX, gLTClockLiftDY,
+                      NSStringFromCGRect(gLTPBBoxRect), NSStringFromCGRect(gHourLabel.frame)]);
         }
     } @catch (__unused NSException *e) {
         writeLog([NSString stringWithFormat:@"[LTClockPreview] 提升时钟异常：%@", e]);
@@ -7212,7 +7271,10 @@ static void LTClockPreviewRestoreToContainer(void) {
         dispatch_async(dispatch_get_main_queue(), ^{ LTClockPreviewRestoreToContainer(); });
         return;
     }
-    if (!gLTClockPreviewLifted) return;
+    if (!gLTClockPreviewLifted) {
+        gLTClockPreviewOrigSuper = nil;
+        return;
+    }
     @try {
         UIView *origSuper = gLTClockPreviewOrigSuper;
         gLTClockPreviewLifted = NO;
@@ -7227,12 +7289,13 @@ static void LTClockPreviewRestoreToContainer(void) {
                 [origSuper insertSubview:gHourLabel atIndex:idx];
             }
             gHourLabel.layer.affineTransform = CGAffineTransformIdentity;
+            gHourLabel.alpha = 1.0;
             if (gHourLabel.hidden) gHourLabel.hidden = NO;
-            // 回到原容器坐标系，按原容器坐标重算 frame（顶部固定，布局与提升前一致）
             BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
-            writeLog([NSString stringWithFormat:@"[LTClockPreview] 退出：时钟已放回原容器 %@ frame=%@",
-                      NSStringFromClass([origSuper class]), NSStringFromCGRect(gHourLabel.frame)]);
+            writeLog([NSString stringWithFormat:@"201 时钟预览已归位（回容器）：%@ frame=%@ HGHT=%.1f",
+                      NSStringFromClass([origSuper class]), NSStringFromCGRect(gHourLabel.frame), gBTBaseAxis]);
         }
+        gLTClockPreviewOrigSuper = nil;
     } @catch (__unused NSException *e) {
         writeLog([NSString stringWithFormat:@"[LTClockPreview] 放回原容器异常：%@", e]);
     }
@@ -7242,23 +7305,23 @@ static void LTRectOverlayHide(void) {
     @try {
         if (gLTOverlayWindow) gLTOverlayWindow.hidden = YES;
     } @catch (__unused NSException *e) {}
+    LTPBWriteSBState(NO, 0.0);
 }
 
 static void LTRectOverlaySync(BOOL updateLevel) {
-    if (!gLTNativeEditActive || !gHourLabel || gTimeActive != 2) return;
+    if (!gLTNativeEditActive || !gHourLabel || gTimeActive != 2) {
+        LTPBWriteSBState(NO, 0.0);
+        return;
+    }
     @try {
-        if (!gHourLabel.window || gHourLabel.hidden || gHourLabel.alpha < 0.05) {
-            if (gLTOverlayWindow) gLTOverlayWindow.hidden = YES;
-            return;
-        }
         if (!LTRectEnsureOverlay()) return;
         LTRectPassThroughWindow *w = gLTOverlayWindow;
         if (!w) return;
 
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (updateLevel || now - gLTLastOverlayLevelAt > 0.6) {
+        if (updateLevel || now - gLTLastOverlayLevelAt > 0.5) {
             gLTLastOverlayLevelAt = now;
-            CGFloat topLevel = w.windowLevel;
+            CGFloat sbTop = w.windowLevel;
             UIWindowScene *ws = w.windowScene;
             for (UIWindow *ow in LTVisibleSceneWindows()) {
                 if (!ow || ow == w) continue;
@@ -7266,35 +7329,43 @@ static void LTRectOverlaySync(BOOL updateLevel) {
                 if (cn && strstr(cn, "Keyboard")) continue;
                 if (ow.windowScene != ws && ws != nil) continue;
                 if (ow.bounds.size.height < 200.0) continue;
-                if (ow.windowLevel > topLevel) topLevel = ow.windowLevel;
+                if (ow.windowLevel > sbTop) sbTop = ow.windowLevel;
             }
-            if (w.windowLevel < topLevel + 1.0 || w.windowLevel > topLevel + 50.0) {
-                w.windowLevel = topLevel + 1.0;
-            }
+            // 关键：PosterBoard 窗口层级也必须压过，否则插件时钟会被 PB 原生编辑页盖住（v197 自定义页只见系统18:47的根因之一）
+            CGFloat targetLevel = MAX(sbTop, gLTPBWindowLevel) + 2.0;
+            if (fabs(w.windowLevel - targetLevel) > 0.25) w.windowLevel = targetLevel;
         }
 
-        if (gLTClockPreviewLifted && gHourLabel.superview != w.rootViewController.view) {
+        if (gHourLabel.superview != w.rootViewController.view) {
             LTClockPreviewLiftToOverlay();
+        } else {
+            LTClockPreviewComputeLiftOffset(w.rootViewController.view);
+            BTApplyTimeLayout(gBTBaseAxis, gBTBaseTopY);
         }
-        LTDiscoverNativeTitleBox(nil, w);
+
         CGFloat maxX = 303.0, maxY = 176.0;
-        BOOL hasNative = LTComputeBoxCornerAndStretch(w, &maxX, &maxY);
+        BOOL hasPBBox = LTComputeBoxCornerAndStretch(w, &maxX, &maxY);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         w.ltHandleView.frame = CGRectMake(maxX - 36.0, maxY - 36.0, 44.0, 44.0);
         w.ltHandleView.hidden = NO;
         [CATransaction commit];
+        [w.rootViewController.view bringSubviewToFront:gHourLabel];
+        [w.rootViewController.view bringSubviewToFront:w.ltHandleView];
         w.hidden = NO;
+        gHourLabel.hidden = NO;
 
-        static NSTimeInterval sLastGeomLog = 0;
+        static NSTimeInterval sLastGeomLog = 0.0;
         if (now - sLastGeomLog > 2.5) {
             sLastGeomLog = now;
-            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] v196 把手贴合原生框: nativeBox=%d corner=(%.1f,%.1f) HGHT=%.0f",
-                      hasNative ? 1 : 0, maxX, maxY, gBTBaseAxis]);
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 201 把手跟随原生框/PB矩形: pbBox=%d corner=(%.1f,%.1f) HGHT=%.0f winLevel=%.1f pbLevel=%.1f",
+                      hasPBBox ? 1 : 0, maxX, maxY, gBTBaseAxis, w.windowLevel, gLTPBWindowLevel]);
         }
     } @catch (__unused NSException *e) {}
 }
+
+static void LTPersistNativeParams(NSString *reason);
 
 static void LTExitNativeEditSession(NSString *reason) {
     if (![NSThread isMainThread]) {
@@ -7302,116 +7373,244 @@ static void LTExitNativeEditSession(NSString *reason) {
         return;
     }
     if (!gLTNativeEditActive && !gLTClockPreviewLifted) return;
-    // 顺序关键：先把时钟插回原容器并恢复布局，再恢复原生短时钟，最后才隐藏 overlay window
+    BOOL isCancel = [reason isEqualToString:@"pb-cancel"];
+
+    // 退出固定顺序：1) 插件时钟放回锁屏容器 -> 2) 恢复原生时钟 -> 3) 还原外框状态 -> 4) 最后隐藏 overlay
     LTClockPreviewRestoreToContainer();
     LTClockPreviewRestoreNativeClocks();
-    gLTClockPreviewGoneSince = 0.0;
     LTRestoreNativeTitleBox();
-    if (gLTPersistOnExitDirty || gLTStyleChangedThisSession) {
-        LTPersistNativeParams(reason);
+    LTPBWriteSBState(NO, 0.0);
+
+    if (!isCancel) {
+        LTPersistNativeParams(reason ?: @"exit");
     } else {
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 退出原生编辑(%@)：未拖动拉长，跳过HGHT写盘，当前HGHT=%.1f", reason ?: @"", gBTBaseAxis]);
+        writeLog([NSString stringWithFormat:@"201 取消退出：预览已归位，保留锁屏当前 HGHT=%.1f（不写偏好，下次完成才持久化）", gBTBaseAxis]);
     }
+
     gLTNativeEditActive = NO;
     gLTNativeEditUntil = 0.0;
     gLTPanUntil = 0.0;
     gLTPanActive = NO;
+    gLTPersistOnExitDirty = NO;
+    gLTStyleChangedThisSession = NO;
     gLTNativeWeightOverride = -1.0;
     gLTNativeColorOverride = nil;
+    gLTPBBoxValid = NO;
     gShrinkEnabled = YES;
+
     LTRectOverlayHide();
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-        (__bridge CFStringRef)kPrefsChangedNotification, NULL, NULL, YES);
+    if (!isCancel) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)kPrefsChangedNotification, NULL, NULL, YES);
+    }
 }
 
-static void LTEnterNativeEditSession(NSString *reason) {
+static void LTEnterNativeEditSession(NSString *reason, NSDictionary *st) {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ LTEnterNativeEditSession(reason); });
+        dispatch_async(dispatch_get_main_queue(), ^{ LTEnterNativeEditSession(reason, st); });
         return;
     }
     if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) return;
+    if (!st || !LTPBStateGateActive(st)) return;
+
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    gLTLastEditorSeenAt = now;
-    gLTNativeEditUntil = now + 8.0;
     BOOL wasActive = gLTNativeEditActive;
+    gLTPBBoxRect = CGRectMake([st[@"boxX"] doubleValue], [st[@"boxY"] doubleValue],
+                              [st[@"boxW"] doubleValue], [st[@"boxH"] doubleValue]);
+    gLTPBWindowLevel = [st[@"winLevel"] doubleValue];
+    gLTPBBoxValid = YES;
     gLTNativeEditActive = YES;
     gShrinkEnabled = NO;
     if (!wasActive) {
-        // 原生编辑期间彻底关闭碰撞回缩，防止 HGHT 被回缩状态机拽回
         gShrinkAnimating = NO;
         BTShrinkStopLink();
         gAltWeightCur = 0.0;
         gLTPersistOnExitDirty = NO;
         gLTStyleChangedThisSession = NO;
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，LTClockPreview提升预览+原生框拉长短 v197）", reason ?: @""]);
-        LTApplyNativeWeightAndColor(nil, nil, @"enter-poll");
+        gLTPBBaseActionSeq = [st[@"actionSeq"] integerValue];
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 201 进入原生时间框编辑联动（来源=%@ box=%@ actionSeq=%ld）",
+                  reason ?: @"", NSStringFromCGRect(gLTPBBoxRect), (long)gLTPBBaseActionSeq]);
     }
-    gLTClockPreviewGoneSince = 0.0;
-    LTRectOverlaySync(YES);   // 内部会调用 LTClockPreviewLiftToOverlay 提升时钟并隐藏原生短时钟
+
+    // 字重/颜色直接采用 PB 上报的真实原生编辑器参数
+    CGFloat w = [st[@"wght"] doubleValue];
+    if (w >= 50.0 && w <= 1000.0) { gBTWeight = w; gLTNativeWeightOverride = w; }
+    UIColor *col = parseHexColor(st[@"colorHex"] ?: @"FFFFFF", nil, @"BTColorHex");
+    if (col) { gBTColor = col; gLTNativeColorOverride = col; }
+
+    // 先隐藏原生时钟，再 lift（内部确保 overlay window 已创建）
+    LTClockPreviewHideNativeClocks();
     LTClockPreviewLiftToOverlay();
-    LTRectOverlaySync(NO);
+    LTRectOverlaySync(YES);
 }
 
-static id LTCurrentTitleStyleConfig(void) {
-    id dc = gLTLastProminentDC;
-    if (!dc || !sSelTitleStyleCfg) return nil;
-    return LTCallObjectGetter(dc, sSelTitleStyleCfg);
+// ===================== 201 PosterBoard 注入看门狗（确保常驻 PB 进程真正重启加载新 dylib） =====================
+static void LTPosterBoardWatchdogTick(void) {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    static NSTimeInterval sFirstSeenAt = 0.0;
+    static NSTimeInterval sLastRunAt = 0.0;
+    static NSTimeInterval sLastKillAt = 0.0;
+    static NSInteger sKillRounds = 0;
+    static BOOL sReportedOK = NO;
+    static NSTimeInterval sLastFailLogAt = 0.0;
+    if (sFirstSeenAt <= 0.0) sFirstSeenAt = now;
+    if (now - sLastRunAt < 5.0) return;
+    sLastRunAt = now;
+    if (now - sFirstSeenAt < 4.0) return;
+
+    @try {
+        NSString *ctor = [NSString stringWithContentsOfFile:@"/var/mobile/LockTimePB.ctor" encoding:NSUTF8StringEncoding error:nil];
+        if ([ctor containsString:@"version=v201"]) {
+            if (!sReportedOK) {
+                sReportedOK = YES;
+                writeLog(@"[PB-WATCH] 已确认 PosterBoard 加载 v201 LockTimePB");
+            }
+            return;
+        }
+        if (gLTNativeEditActive) return;
+        NSDictionary *st = LTPBReadStateCached(NO);
+        if (st && [st[@"active"] boolValue] && now - [st[@"ping"] doubleValue] < 4.0) return;
+
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+        size_t len = 0;
+        if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return;
+        NSMutableData *buf = [NSMutableData dataWithLength:len];
+        if (!buf || sysctl(mib, 4, buf.mutableBytes, &len, NULL, 0) != 0) return;
+        int count = (int)(len / sizeof(struct kinfo_proc));
+        struct kinfo_proc *kp = (struct kinfo_proc *)buf.mutableBytes;
+        NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+        for (int i = 0; i < count; i++) {
+            pid_t pid = kp[i].kp_proc.p_pid;
+            const char *comm = kp[i].kp_proc.p_comm;
+            if (pid > 1 && comm && strcmp(comm, "PosterBoard") == 0) [pids addObject:@(pid)];
+        }
+        if (pids.count == 0) return; // 未运行时下次拉起会自动加载新 dylib
+
+        if (sKillRounds < 6) {
+            if (now - sLastKillAt < 20.0) return;
+            sLastKillAt = now;
+            sKillRounds++;
+            for (NSNumber *pn in pids) {
+                int rc = kill((pid_t)pn.intValue, SIGKILL);
+                writeLog([NSString stringWithFormat:@"[PB-WATCH] PosterBoard 尚未加载 v201，发送 SIGKILL pid=%@ rc=%d 第%ld/6轮", pn, rc, (long)sKillRounds]);
+            }
+        } else if (now - sLastFailLogAt > 30.0) {
+            sLastFailLogAt = now;
+            writeLog([NSString stringWithFormat:@"[PB-WATCH] 已重启 PosterBoard %ld 轮仍无 v201 ctor（pids=%@），请手动重启一次手机或检查注入", (long)sKillRounds, pids]);
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 static void LTNativeEditTick(void) {
-    if ([NSThread isMainThread]) {
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (now - gLTLastTickAt < 0.18) return;
-        gLTLastTickAt = now;
-        @try {
-            if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) {
-                if (gLTNativeEditActive) LTExitNativeEditSession(@"feature-or-mode-off");
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ LTNativeEditTick(); });
+        return;
+    }
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - gLTLastTickAt < 0.12) return;
+    gLTLastTickAt = now;
+
+    LTPosterBoardWatchdogTick();
+
+    @try {
+        NSDictionary *st = LTPBReadStateCached(NO);
+        BOOL pbGate = LTPBStateGateActive(st);
+        gLTPBLastRawActive = pbGate;
+
+        if (!pbGate) {
+            gLTPBBoxValid = NO;
+            if (gLTNativeEditActive || gLTClockPreviewLifted) {
+                LTExitNativeEditSession(@"pb-inactive-or-heartbeat-stale");
+            }
+            return;
+        }
+
+        if (!LTNativeFeatureOn() || !prefEnabled() || gTimeActive != 2) {
+            if (gLTNativeEditActive || gLTClockPreviewLifted) LTExitNativeEditSession(@"mode-or-feature-off");
+            return;
+        }
+
+        // 实时刷新 PB 框矩形与层级
+        gLTPBBoxRect = CGRectMake([st[@"boxX"] doubleValue], [st[@"boxY"] doubleValue],
+                                  [st[@"boxW"] doubleValue], [st[@"boxH"] doubleValue]);
+        gLTPBWindowLevel = [st[@"winLevel"] doubleValue];
+        gLTPBBoxValid = YES;
+
+        if (!gLTNativeEditActive) {
+            LTEnterNativeEditSession(@"pb-titlebox-visible", st);
+        }
+        if (!gLTNativeEditActive) return;
+
+        // 先处理原生「完成 / 取消」按钮动作序号
+        NSInteger seq = [st[@"actionSeq"] integerValue];
+        NSString *act = [st[@"lastAction"] description];
+        if (seq > gLTPBBaseActionSeq) {
+            if ([act isEqualToString:@"cancel"]) {
+                LTExitNativeEditSession(@"pb-cancel");
+                return;
+            } else if ([act isEqualToString:@"done"]) {
+                LTExitNativeEditSession(@"pb-done");
                 return;
             }
-            BOOL editorVis = LTScanVisibleNativeEditor(YES);
-            if (gLTNativeEditActive) {
-                if (editorVis) {
-                    gLTLastEditorSeenAt = now;
-                    gLTClockPreviewGoneSince = 0.0;   // 仍看得到编辑界面：清零 4s 消失计时
-                    if (!gLockVisible) {
-                        gLockVisible = YES;
-                        startTimerIfNeeded();
-                    }
-                    if (gContainer && gContainer.hidden) {
-                        gContainer.hidden = NO;
-                    }
-                } else {
-                    if (gLTClockPreviewGoneSince <= 0.0) gLTClockPreviewGoneSince = now;
-                }
-                // 每拍强制关闭回缩（防原生面板切换触发 applyStyles/外部重置）
-                if (!gLTPanActive) {
-                    gShrinkEnabled = NO;
-                    if (gShrinkAnimating) { gShrinkAnimating = NO; BTShrinkStopLink(); }
-                }
-                // 0.3s 轮询原生字重/颜色（已验证生效的通道）
-                if (now - gLTLastWeightPollAt >= 0.28) {
-                    gLTLastWeightPollAt = now;
-                    LTApplyNativeWeightAndColor(nil, nil, @"poll-timeview");
-                    if (gLTClockPreviewLifted) LTClockPreviewHideNativeClocks();
-                }
-                // 悬浮时钟与把手几何同步
-                LTRectOverlaySync(NO);
+        }
 
-                // 退出条件：连续 4s 看不到编辑界面（含直接锁屏、切走不再回编辑页），且手指当前未在拖把手
-                BOOL gone4s = (gLTClockPreviewGoneSince > 0.0 && (now - gLTClockPreviewGoneSince >= 4.0));
-                if (gone4s && !gLTPanActive) {
-                    writeLog([NSString stringWithFormat:@"[LTClockPreview] 超过4s未看到原生编辑界面，自动结束会话并放回时钟"]);
-                    LTExitNativeEditSession(@"editor-gone-4s");
+        if (!gLTPanActive) {
+            gShrinkEnabled = NO;
+            if (gShrinkAnimating) { gShrinkAnimating = NO; BTShrinkStopLink(); }
+        }
+        if (gContainer && gContainer.hidden) gContainer.hidden = NO;
+
+        // 第2+字体卡：切回显示 PB 原生选中字体时钟（PB 已恢复原生时钟与原生框），临时藏起插件预览与把手；切回第1字体自动恢复
+        BOOL fontOther = [st[@"fontOther"] boolValue];
+        if (fontOther) {
+            if (gHourLabel && !gHourLabel.hidden) gHourLabel.hidden = YES;
+            if (gLTOverlayWindow) {
+                if (gLTOverlayWindow.ltHandleView) gLTOverlayWindow.ltHandleView.hidden = YES;
+                gLTOverlayWindow.hidden = YES;
+            }
+            LTPBWriteSBState(NO, 0.0);
+        } else {
+            // 每拍：先隐藏原生时钟，再确保 lift + 同步位置/把手/原生框高度
+            LTClockPreviewHideNativeClocks();
+            if (!gLTClockPreviewLifted) LTClockPreviewLiftToOverlay();
+            LTRectOverlaySync(NO);
+
+            if (now - gLTLastWeightPollAt >= 0.12) {
+                gLTLastWeightPollAt = now;
+                CGFloat w = [st[@"wght"] doubleValue];
+                BOOL changed = NO;
+                if (w >= 50.0 && w <= 1000.0 && fabs(w - gBTWeight) >= 0.5) {
+                    gBTWeight = w;
+                    gLTNativeWeightOverride = w;
+                    changed = YES;
                 }
-            } else {
-                if (editorVis || (gLTLastEditorSeenAt > 0.0 && now - gLTLastEditorSeenAt < 0.8)) {
-                    LTEnterNativeEditSession(editorVis ? @"tick-scan" : @"recent-editor-signal");
+                UIColor *col = parseHexColor(st[@"colorHex"] ?: @"FFFFFF", nil, @"BTColorHex");
+                if (col) {
+                    NSString *h1 = LTHexStringFromColor(col);
+                    NSString *h2 = LTHexStringFromColor(gBTColor);
+                    if (!h1 || ![h1 isEqualToString:h2]) {
+                        gBTColor = col;
+                        gLTNativeColorOverride = col;
+                        changed = YES;
+                    }
+                }
+                if (changed) {
+                    gLTStyleChangedThisSession = YES;
+                    LTReapplyBTVisualNow();
+                    LTRectOverlaySync(NO);
+                    writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 201 实时同步PB字重颜色 wght=%.1f color=%@", gBTWeight, LTHexStringFromColor(gBTColor)]);
                 }
             }
-        } @catch (__unused NSException *e) {}
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{ LTNativeEditTick(); });
-    }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTPBStateDarwinCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *info, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)info; (void)userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gLTPBLastReadAt = 0.0;   // 强制下一拍立即重读最新状态
+        LTNativeEditTick();
+    });
 }
 
 // —— Hook IMP（纯 runtime method_setImplementation） ——
@@ -7441,17 +7640,7 @@ static void LTSwizzleMethodWithIMP(Class cls, SEL sel, IMP newImp, IMP *outOrig)
 
 static void LTHookVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (sOrigVCViewWillAppear) ((void (*)(id, SEL, BOOL))sOrigVCViewWillAppear)(self, _cmd, animated);
-    @try {
-        if (LTClassObjMatches([self class], YES, NO)) {
-            NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-            gLTLastEditorSeenAt = now;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (prefEnabled() && gTimeActive == 2 && LTNativeFeatureOn()) {
-                    LTEnterNativeEditSession(@"vc-willappear");
-                }
-            });
-        }
-    } @catch (__unused NSException *e) {}
+    // 201：不在 SB 按 PREditor*/CSPosterSwitcher 类名进入编辑（相册“照片”页与双卡预览层也会命中），统一由 PB 时间框状态门控
 }
 
 static void LTHookVCViewDidDisappear(id self, SEL _cmd, BOOL animated) {
@@ -7461,121 +7650,52 @@ static void LTHookVCViewDidDisappear(id self, SEL _cmd, BOOL animated) {
 static void LTHookStylingFromConfig(id self, SEL _cmd, id cfg, id bundleURL, id role) {
     if (sOrigStylingFromConfig) ((void (*)(id, SEL, id, id, id))sOrigStylingFromConfig)(self, _cmd, cfg, bundleURL, role);
     @try {
-        if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
+        if (!gLTNativeEditActive) return;   // 只在 PB 原生时间框编辑会话中响应
         gLTLastProminentDC = self;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        BOOL alreadyEditing = gLTNativeEditActive || (now - gLTLastEditorSeenAt < 3.0) || LTScanVisibleNativeEditor(NO);
-        if (!alreadyEditing) return;
-        gLTLastStyleSignalAt = now;
-        gLTLastEditorSeenAt = now;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
-            if (!gLTNativeEditActive && !LTIsNativeEditSessionActive() && !LTScanVisibleNativeEditor(NO)) return;
-            if (!gLTNativeEditActive) LTEnterNativeEditSession(@"styling-callback");
-            LTApplyNativeWeightAndColor(cfg, nil, @"styling-hook");
-        });
+        if (![NSThread isMainThread]) return;
+        NSDictionary *st = LTPBReadStateCached(YES);
+        if (LTPBStateGateActive(st)) {
+            UIColor *col = LTColorFromConfig(cfg);
+            if (col) {
+                gBTColor = col; gLTNativeColorOverride = col;
+                gLTStyleChangedThisSession = YES;
+                LTReapplyBTVisualNow();
+            }
+        }
     } @catch (__unused NSException *e) {}
 }
 
 static void LTHookProminentSetTextColor(id self, SEL _cmd, UIColor *color) {
     if (sOrigProminentSetTextColor) ((void (*)(id, SEL, UIColor *))sOrigProminentSetTextColor)(self, _cmd, color);
     @try {
-        if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn() || !color) return;
-        gLTLastProminentDC = self;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        BOOL alreadyEditing = gLTNativeEditActive || (now - gLTLastEditorSeenAt < 3.0) || LTScanVisibleNativeEditor(NO);
-        if (!alreadyEditing) return;
-        gLTLastStyleSignalAt = now;
-        gLTLastEditorSeenAt = now;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
-            if (!gLTNativeEditActive && !LTIsNativeEditSessionActive() && !LTScanVisibleNativeEditor(NO)) return;
-            if (!gLTNativeEditActive) LTEnterNativeEditSession(@"setTextColor");
-            LTApplyNativeWeightAndColor(nil, color, @"setTextColor");
-        });
+        if (!gLTNativeEditActive || !prefEnabled() || gTimeActive != 2 || !color) return;
+        if (![NSThread isMainThread]) return;
+        gBTColor = color;
+        gLTNativeColorOverride = color;
+        gLTStyleChangedThisSession = YES;
+        LTReapplyBTVisualNow();
     } @catch (__unused NSException *e) {}
 }
 
 static void LTHookTimeUpdateTimeString(id self, SEL _cmd) {
     if (sOrigTimeUpdateTimeString) ((void (*)(id, SEL))sOrigTimeUpdateTimeString)(self, _cmd);
-    @try {
-        gLTNativeTimeViewCache = self;
-        if (!gLTNativeEditActive || !prefEnabled() || gTimeActive != 2 || !LTNativeFeatureOn()) return;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (now - gLTLastWeightPollAt < 0.05) return;
-        gLTLastWeightPollAt = now;
-        __weak id weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!gLTNativeEditActive || !prefEnabled() || gTimeActive != 2) return;
-            id tv = weakSelf ?: LTFindNativeTimeView();
-            NSString *src = nil;
-            UIFont *f = LTFontFromNativeTimeView(tv, &src);
-            CGFloat w = LTExtractWghtFromUIFont(f);
-            if (w >= 50.0 && w <= 1000.0 && (gLTNativeWeightOverride < 0.0 || fabs(w - gBTWeight) >= 1.0)) {
-                gBTWeight = w;
-                gLTNativeWeightOverride = w;
-                gLTLastStyleSignalAt = [[NSDate date] timeIntervalSince1970];
-                LTReapplyBTVisualNow();
-                LTRectOverlaySync(NO);
-                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] _updateTimeString 同步字重 wght=%.1f (src=%@ font=%@)",
-                          w, src ?: @"", f.fontName ?: @""]);
-            }
-        });
-    } @catch (__unused NSException *e) {}
+    // 201：移除 SB baseFont trait 折算字重覆盖（曾产生 wght=111 覆盖用户 400），字重统一由 PB 真实 wght 轴下发
 }
 
 static void LTHookPreEditorReticle(id self, SEL _cmd) {
     if (sOrigPreEditorReticle) ((void (*)(id, SEL))sOrigPreEditorReticle)(self, _cmd);
-    @try {
-        gLTPreEditorRootVC = self;
-        if ([NSThread isMainThread]) {
-            LTDiscoverNativeTitleBox(self, gLTOverlayWindow);
-            if (gLTNativeEditActive) LTRectOverlaySync(NO);
-        }
-        UIViewController *vc = (UIViewController *)self;
-        if (!vc.isViewLoaded || !vc.view || !vc.view.window) return;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        gLTLastEditorSeenAt = now;
-        if (now - gLTLastWeightPollAt > 0.25 && gLTNativeEditActive) {
-            gLTLastWeightPollAt = now;
-            LTApplyNativeWeightAndColor(nil, nil, @"reticle-poll");
-        }
-        if (!gLTNativeEditActive) {
-            static NSTimeInterval sLastEnterReq = 0;
-            if (now - sLastEnterReq > 0.8) {
-                sLastEnterReq = now;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (prefEnabled() && gTimeActive == 2 && LTNativeFeatureOn()) {
-                        LTEnterNativeEditSession(@"reticle-frames");
-                    }
-                });
-            }
-        }
-    } @catch (__unused NSException *e) {}
+    // 201：SB 侧 reticle 回调不触发 lift
 }
 
 static void LTHookPreEditorViewDidLoad(id self, SEL _cmd) {
     if (sOrigPreEditorViewDidLoad) ((void (*)(id, SEL))sOrigPreEditorViewDidLoad)(self, _cmd);
-    @try {
-        gLTLastEditorSeenAt = [[NSDate date] timeIntervalSince1970];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (prefEnabled() && gTimeActive == 2 && LTNativeFeatureOn()) {
-                LTEnterNativeEditSession(@"preeditor-didload");
-            }
-        });
-    } @catch (__unused NSException *e) {}
 }
 
 static void LTNativeLockStateCb(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *info, CFDictionaryRef userInfo) {
     (void)center; (void)observer; (void)name; (void)info; (void)userInfo;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gLTPanActive && !LTNativeEditorCurrentlyVisible()) {
-            if (gLTNativeEditActive || gLTClockPreviewLifted) {
-                LTExitNativeEditSession(@"darwin-lockstate");
-            }
-        } else if (gLTNativeEditActive && !gLTPanActive) {
-            // 锁屏过渡动画中编辑视图可能短暂仍报可见：标记消失起点，交给 4s 计时兜底结束会话
-            gLTClockPreviewGoneSince = [[NSDate date] timeIntervalSince1970];
+        if (gLTNativeEditActive || gLTClockPreviewLifted) {
+            LTExitNativeEditSession(@"darwin-lockstate");
         }
     });
 }
@@ -7583,8 +7703,8 @@ static void LTNativeLockStateCb(CFNotificationCenterRef center, void *observer, 
 static void LTStartNativeTimer(void) {
     if (gLTNativeTimer) return;
     gLTNativeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(gLTNativeTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                              (int64_t)(0.3 * NSEC_PER_SEC), (int64_t)(0.05 * NSEC_PER_SEC));
+    dispatch_source_set_timer(gLTNativeTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                              (int64_t)(0.2 * NSEC_PER_SEC), (int64_t)(0.04 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(gLTNativeTimer, ^{ LTNativeEditTick(); });
     dispatch_resume(gLTNativeTimer);
 }
@@ -7646,6 +7766,9 @@ static void LTAttachNativeEditIntegration(void) {
 
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                &LTPBStateDarwinCallback, kPBPBStateDarwin, NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
             writeLog(@"[NATIVE-EDIT] v196 原生编辑联动 hook 装配完成（原生框高度同步+右下弯钩把手穿透window，无自绘外框 + timeView字重/颜色 + 独立定时器）");
         } @catch (__unused NSException *e) {
@@ -7730,6 +7853,7 @@ static void applyStyles(void) {
         CGFloat btHeight = (CGFloat)readFloat(prefs, @"BTHeight", 450.0);   // HGHT 高度轴 100~500
         if (btHeight < 100.0) btHeight = 100.0;
         if (btHeight > 500.0) btHeight = 500.0;
+        if (gLTNativeEditActive) btHeight = gBTBaseAxis;   // 201：编辑会话期间保留把手/预览当前 HGHT
         CGFloat btWidth  = (CGFloat)readFloat(prefs, @"BTWidth", 100.0);    // wdth 宽度轴 60~100
         if (btWidth < 60.0) btWidth = 60.0;
         if (btWidth > 100.0) btWidth = 100.0;
@@ -9063,7 +9187,7 @@ static void ltPosixEarlyMarker(void) {
         // 双目录重复加载：不写启动头、不装配，避免双标签/重复 hook。
         return;
     }
-    writeLog(@"LockTime v197 已加载（时间1/时间2 合并版，iOS17 nathanlr rootless，LTClockPreview）");
+    writeLog(@"LockTime v201 已加载（回退v197基线重做原生编辑联动：PB时间框门控+跨进程窗口层级+真实wght轴/颜色同步）");
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{ registerCustomFonts(); LTAttachNativeEditIntegration(); });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),

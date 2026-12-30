@@ -47,17 +47,17 @@ if [ -d "$DL" ]; then
         # 清理本包历次安装临时残留与合并进来的旧独立 BigTime 运行时副本
         rm -f "$TI/.LockTime.dylib.ltmp."* "$TI/.LockTime.plist.ltmp."* 2>/dev/null || true
         rm -f "$TI/BigTime.dylib" "$TI/BigTime.plist" 2>/dev/null || true
-        # 清理 191~195 postinst 拷入 TweakInject、不受 dpkg 清单管理的 PosterBoard 注入残留
-        # （v196 回退 189 单进程架构，只注入 SpringBoard，不再需要 LockTimePB 注入 PosterBoard）
-        rm -f "$TI/LockTimePB.dylib" "$TI/LockTimePB.plist" 2>/dev/null || true
-        # 清理 $DL 下可能残留的 .dpkg-new/.dpkg-old 同名旧备份不影响注入（只保留 dpkg 正常管理）
-
+        # 201：重新启用干净的 PosterBoard 原生编辑辅助 dylib（原生时间框句柄与原生字重/颜色在 PB 进程）
         if [ ! "$DL" -ef "$TI" ]; then
             copy_atomic "$DL/LockTime.dylib" "$TI/LockTime.dylib" 0755
             copy_atomic "$DL/LockTime.plist" "$TI/LockTime.plist" 0644
+            copy_atomic "$DL/LockTimePB.dylib" "$TI/LockTimePB.dylib" 0755
+            copy_atomic "$DL/LockTimePB.plist" "$TI/LockTimePB.plist" 0644
             copy_atomic "$DL/axs66.otf" "$TI/axs66.otf" 0644
         fi
     fi
+    chmod 0755 "$DL/LockTimePB.dylib" 2>/dev/null || true
+    chmod 0644 "$DL/LockTimePB.plist" 2>/dev/null || true
 fi
 
 # 安全模式文件检查与精确清理：只清理“空文件”（launchd 启动失败占位）或含 SB crash occured 的崩溃残留
@@ -84,7 +84,7 @@ fi
 
 # 单例锁旧文件清理 + 运行标记/日志/偏好文件属主与可写权限修复（防 mobile 身份 SpringBoard 写不进）
 rm -f /var/mobile/Library/LockTime.singleton.lock 2>/dev/null || true
-for f in /var/mobile/LockTime.ctor /var/mobile/LockTime.log /var/mobile/LockTime.artwork.log; do
+for f in /var/mobile/LockTime.ctor /var/mobile/LockTimePB.ctor /var/mobile/LockTime.log /var/mobile/LockTimePB.log /var/mobile/LockTime.artwork.log; do
     if [ -e "$f" ]; then
         chown mobile:mobile "$f" 2>/dev/null || chown 501:501 "$f" 2>/dev/null || true
         chmod 0666 "$f" 2>/dev/null || true
@@ -117,7 +117,7 @@ for src in "$DL/axs66.otf" \
 done
 
 {
-    echo "===== LockTime v197 postinst $(date) ====="
+    echo "===== LockTime v201 postinst $(date) ====="
     echo "POSTINST v197: atomic-copy done, no SB kill; JBROOT=[$JBROOT] EKSAFE: $EK_STATE"
     ls -ld "$JBROOT/Library/MobileSubstrate/DynamicLibraries" "$JBROOT/usr/lib/TweakInject" "$JBROOT/usr/lib/ellekit" 2>&1 || true
     ls -la "$TI" 2>&1 | head -60 || true
@@ -140,6 +140,44 @@ done
     ls -l /var/jb/usr/lib/ellekit/MobileSafety.dylib /var/jb/usr/lib/ellekit/libinjector.dylib 2>&1 || true
 } >> /var/mobile/LockTime.install.log 2>/dev/null || true
 chown mobile:mobile /var/mobile/LockTime.install.log 2>/dev/null || true
+chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
+
+# 201：重启 PosterBoard 使其立即加载新 LockTimePB.dylib（Respring 不会重启常驻 PosterBoard）。
+# 绝不杀 SpringBoard；同时 SB 内 LTPosterBoardWatchdogTick 会兜底检测未加载 v201 的 PB 并发 SIGKILL 触发系统重拉。
+rm -f /var/mobile/Library/LockTime.pbstate.plist /var/mobile/Library/LockTime.sbstate.plist /var/mobile/Library/LockTime.editstate.plist 2>/dev/null || true
+JBROOT_R="${JBROOT:-/var/jb}"
+KA=""
+for k in "$JBROOT_R/usr/bin/killall" "$JBROOT_R/bin/killall" /var/jb/usr/bin/killall /usr/bin/killall /bin/killall; do
+    if [ -x "$k" ]; then KA="$k"; break; fi
+done
+PB_KILL_INFO="none"
+if [ -n "$KA" ]; then
+    "$KA" -9 PosterBoard >/dev/null 2>&1
+    PB_KILL_INFO="killall:$KA rc=$?"
+fi
+PSB=""
+for p in "$JBROOT_R/bin/ps" "$JBROOT_R/usr/bin/ps" /var/jb/bin/ps /usr/bin/ps /bin/ps; do
+    if [ -x "$p" ]; then PSB="$p"; break; fi
+done
+if [ -n "$PSB" ]; then
+    ps_out=$("$PSB" -ax -o pid=,comm= 2>/dev/null || "$PSB" -ax 2>/dev/null || true)
+    echo "$ps_out" | while IFS= read -r line; do
+        case "$line" in
+            *PosterBoard*)
+                set -- $line
+                case "${1:-}" in
+                    ''|*[!0-9]*) : ;;
+                    *) if [ "$1" -gt 1 ] 2>/dev/null; then kill -9 "$1" 2>/dev/null || true; fi ;;
+                esac
+                ;;
+        esac
+    done
+    PB_KILL_INFO="$PB_KILL_INFO + ps-kill($PSB)"
+fi
+echo "POSTINST v201: PosterBoard restart attempted ($PB_KILL_INFO), SpringBoard untouched" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+if [ -f /var/mobile/LockTimePB.ctor ]; then
+    echo "POSTINST v201: OLD LockTimePB.ctor: $(head -n 2 /var/mobile/LockTimePB.ctor 2>/dev/null | tr '\n' ' ')" >> /var/mobile/LockTime.install.log 2>/dev/null || true
+fi
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
 exit 0

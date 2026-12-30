@@ -11,6 +11,10 @@ case "$1" in
 
         # 2) 单例锁 / 注入标记 / 运行日志 / 安装日志（时间1/时间2 合并版固定路径）
         rm -f /var/mobile/Library/LockTime.singleton.lock
+        rm -f /var/mobile/Library/LockTimePB.singleton.lock
+        rm -f /var/mobile/Library/LockTime.pbstate.plist /var/mobile/Library/LockTime.sbstate.plist
+        rm -f /var/mobile/LockTimePB.ctor /var/mobile/LockTimePB.log
+        rm -f /var/jb/usr/lib/TweakInject/LockTimePB.dylib /var/jb/usr/lib/TweakInject/LockTimePB.plist
         rm -f /var/mobile/LockTime.ctor
         rm -f /var/mobile/LockTime.log
         rm -f /var/mobile/LockTime.artwork.log
