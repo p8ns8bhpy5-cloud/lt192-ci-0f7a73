@@ -84,7 +84,7 @@ static void PBLog(NSString *msg) {
 
 static BOOL PBClassNameHas(id obj, NSString *needle) {
     if (!obj || !needle) return NO;
-    return [[NSStringFromClass([obj class]) ?: @""] containsString:needle];
+    return [(NSStringFromClass([obj class]) ?: @"") containsString:needle];
 }
 
 static id PBCallObject(id obj, SEL sel) {
@@ -669,7 +669,7 @@ static void PBWriteStateNow(BOOL notify, NSString *reason) {
         gPBLastHeartbeatAt = now;
         if (notify) CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), kPBStateDarwin, NULL, NULL, YES);
 
-        NSString *sig = [NSString stringWithFormat:@"%d|%d|%d|%.1f|%.1f|%.1f|%.1f|%.1f|%@|%ld",
+        NSString *sig = [NSString stringWithFormat:@"%d|%d|%d|%.1f|%.1f|%.1f|%.1f|%@|%ld",
                          gPBEditorActive, gPBFontOther, (int)round(gPBWght),
                          [st[@"boxX"] doubleValue], [st[@"boxY"] doubleValue],
                          [st[@"boxW"] doubleValue], [st[@"boxH"] doubleValue],
