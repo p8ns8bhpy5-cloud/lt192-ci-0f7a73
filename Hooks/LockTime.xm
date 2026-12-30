@@ -6556,6 +6556,18 @@ static UIColor *LTColorFromConfig(id cfg) {
     return nil;
 }
 
+static __weak UIView *gLTNativeTitleBox = nil;
+static BOOL gLTNativeTitleBoxHasOrig = NO;
+static CGRect gLTNativeTitleBoxOrigFrame = CGRectZero;
+static __weak id gLTPreEditorRootVC = nil;
+static BOOL gLTPersistOnExitDirty = NO;
+static BOOL gLTStyleChangedThisSession = NO;
+static NSTimeInterval gLTBoxSearchAt = 0.0;
+static BOOL gLTBoxPropsLogged = NO;
+static BOOL gLTBoxLockLogged = NO;
+static void LTDiscoverNativeTitleBox(id preEditorVC, UIWindow *overlayWindow);
+static void LTRestoreNativeTitleBox(void);
+
 static void LTReapplyBTVisualNow(void) {
     if (!prefEnabled() || gTimeActive != 2 || !gHourLabel || !gContainer) return;
     @try {
@@ -6599,6 +6611,7 @@ static void LTApplyNativeWeightAndColor(id cfg, UIColor *directColor, NSString *
             }
         }
         if (changed) {
+            gLTStyleChangedThisSession = YES;
             LTReapplyBTVisualNow();
             LTRectOverlaySync(NO);
             static NSTimeInterval sLastLogAt = 0;
@@ -6641,7 +6654,6 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
 @end
 
 @interface LTRectPassThroughWindow : UIWindow
-@property (nonatomic, strong) CAShapeLayer *ltReticleLayer;
 @property (nonatomic, strong) UIView *ltHandleView;
 @property (nonatomic, strong) CAShapeLayer *ltHandleArcLayer;
 @property (nonatomic, strong) UIPanGestureRecognizer *ltPan;
@@ -6694,7 +6706,7 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
             gLTPanUntil = now + 8.0;
             gLTLastStyleSignalAt = now;
             gLTLastEditorSeenAt = now;
-            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 把手拖动拉长开始 startHGHT=%.1f", gLTPanStartAxis]);
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 把手拖动拉长开始 startHGHT=%.1f nativeBox=%d", gLTPanStartAxis, gLTNativeTitleBoxHasOrig ? 1 : 0]);
         } else if (gr.state == UIGestureRecognizerStateChanged) {
             if (!gLTPanActive) return;
             CGFloat dy = [gr translationInView:gr.view].y;
@@ -6719,6 +6731,7 @@ static LTRectPassThroughWindow *gLTOverlayWindow = nil;
             if (!gLTPanActive) return;
             gLTPanActive = NO;
             gLTPanUntil = now + 4.0;
+            gLTPersistOnExitDirty = YES;
             LTPersistNativeParams([NSString stringWithFormat:@"handle-pan-end-%ld", (long)gr.state]);
             LTRectOverlaySync(NO);
         }
@@ -6773,27 +6786,18 @@ static BOOL LTRectEnsureOverlay(void) {
         rvc.view.frame = CGRectMake(0, 0, b.size.width, b.size.height);
         w.rootViewController = rvc;
 
-        CAShapeLayer *ret = [CAShapeLayer layer];
-        ret.fillColor = [UIColor clearColor].CGColor;
-        ret.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
-        ret.lineWidth = 2.0;
-        ret.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.45].CGColor;
-        ret.shadowOpacity = 0.35;
-        ret.shadowRadius = 2.0;
-        ret.shadowOffset = CGSizeZero;
-        [w.rootViewController.view.layer addSublayer:ret];
-
-        UIView *hv = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 32.0, 32.0)];
+        // v196：彻底移除自绘大白外框，只保留贴合原生框右下角的细弯钩把手
+        UIView *hv = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 44.0, 44.0)];
         hv.backgroundColor = [UIColor clearColor];
         hv.userInteractionEnabled = YES;
         CAShapeLayer *arc = [CAShapeLayer layer];
         UIBezierPath *bp = [UIBezierPath bezierPath];
-        [bp moveToPoint:CGPointMake(7.0, 25.0)];
-        [bp addCurveToPoint:CGPointMake(25.0, 7.0) controlPoint1:CGPointMake(19.0, 25.0) controlPoint2:CGPointMake(25.0, 19.0)];
+        [bp moveToPoint:CGPointMake(9.0, 36.0)];
+        [bp addCurveToPoint:CGPointMake(36.0, 9.0) controlPoint1:CGPointMake(26.0, 36.0) controlPoint2:CGPointMake(36.0, 26.0)];
         arc.path = bp.CGPath;
         arc.fillColor = [UIColor clearColor].CGColor;
-        arc.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.96].CGColor;
-        arc.lineWidth = 9.0;
+        arc.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.95].CGColor;
+        arc.lineWidth = 5.0;
         arc.lineCap = kCALineCapRound;
         arc.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.4].CGColor;
         arc.shadowOpacity = 0.32;
@@ -6813,7 +6817,6 @@ static BOOL LTRectEnsureOverlay(void) {
         pan.delegate = pt;
         [rvc.view addGestureRecognizer:pan];
 
-        w.ltReticleLayer = ret;
         w.ltHandleView = hv;
         w.ltHandleArcLayer = arc;
         w.ltPan = pan;
@@ -6821,12 +6824,214 @@ static BOOL LTRectEnsureOverlay(void) {
         w.windowLevel = 1000.0;
         w.hidden = NO;   // 绝不调用 makeKeyAndVisible / makeKeyWindow
         gLTOverlayWindow = w;
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 外框+把手 overlay window 已创建 frame=%@", NSStringFromCGRect(w.frame)]);
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] v196 把手 overlay window 已创建（无自绘外框） frame=%@", NSStringFromCGRect(w.frame)]);
         return YES;
     } @catch (__unused NSException *e) {
         writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 创建外框 window 异常：%@", e]);
         return NO;
     }
+}
+
+// ===================== v196：原生时间框句柄查找 / 原生框高度同步（绝不自绘外框） =====================
+static void LTApplyNativeBoxHeightToView(UIView *nb, CGFloat newH) {
+    if (!nb || !nb.superview || !gLTNativeTitleBoxHasOrig) return;
+    @try {
+        if (newH < 34.0) newH = 34.0;
+        if (newH > 540.0) newH = 540.0;
+        CGRect f = gLTNativeTitleBoxOrigFrame;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        nb.frame = CGRectMake(f.origin.x, f.origin.y, f.size.width, newH);
+        nb.layer.needsDisplayOnBoundsChange = YES;
+        [nb setNeedsLayout];
+        [CATransaction commit];
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTRestoreNativeTitleBox(void) {
+    @try {
+        UIView *nb = gLTNativeTitleBox;
+        if (nb && gLTNativeTitleBoxHasOrig && nb.superview) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            nb.frame = gLTNativeTitleBoxOrigFrame;
+            [nb setNeedsLayout];
+            [CATransaction commit];
+        }
+    } @catch (__unused NSException *e) {}
+    gLTNativeTitleBoxHasOrig = NO;
+}
+
+static void LTCollectClassReticleViews(UIView *root, NSMutableArray *out, NSInteger *budget) {
+    if (!root || *budget <= 0) return;
+    (*budget)--;
+    @try {
+        NSString *cn = NSStringFromClass([root class]) ?: @"";
+        if ([cn rangeOfString:@"eticle"].location != NSNotFound && ![out containsObject:root]) {
+            [out addObject:root];
+        }
+        for (UIView *sub in root.subviews) LTCollectClassReticleViews(sub, out, budget);
+    } @catch (__unused NSException *e) {}
+}
+
+static void LTDiscoverNativeTitleBox(id preEditorVC, UIWindow *overlayWindow) {
+    if (preEditorVC) gLTPreEditorRootVC = preEditorVC;
+    UIView *cur = gLTNativeTitleBox;
+    if (cur && cur.window && cur.superview && !cur.hidden && cur.alpha > 0.05 && gLTNativeTitleBoxHasOrig) {
+        return;
+    }
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - gLTBoxSearchAt < 0.45) return;
+    gLTBoxSearchAt = now;
+
+    NSMutableArray *cands = [NSMutableArray array];
+    NSMutableArray *titles = [NSMutableArray array];
+    id vc = preEditorVC ?: gLTPreEditorRootVC;
+
+    @try {
+        if (vc && [vc isKindOfClass:[UIViewController class]]) {
+            UIViewController *pvc = (UIViewController *)vc;
+            Class c = [vc class];
+            int depth = 0;
+            NSMutableArray *propNames = [NSMutableArray array];
+            while (c && depth++ < 8) {
+                unsigned int pc = 0;
+                objc_property_t *plist = class_copyPropertyList(c, &pc);
+                for (unsigned int i = 0; i < pc; i++) {
+                    const char *pnC = property_getName(plist[i]);
+                    const char *attrC = property_getAttributes(plist[i]);
+                    if (!pnC) continue;
+                    NSString *pn = [NSString stringWithUTF8String:pnC];
+                    NSString *lower = pn.lowercaseString;
+                    if ([lower containsString:@"reticle"]) {
+                        if (propNames.count < 16) [propNames addObject:pn];
+                        if (!attrC || !strstr(attrC, "T@")) continue;
+                        @try {
+                            id val = [vc valueForKey:pn];
+                            if ([val isKindOfClass:[UIView class]] && ![cands containsObject:val]) {
+                                [cands addObject:val];
+                                if ([lower containsString:@"title"]) [titles addObject:val];
+                            }
+                        } @catch (__unused NSException *e) {}
+                    }
+                }
+                if (plist) free(plist);
+                unsigned int ic = 0;
+                Ivar *ilist = class_copyIvarList(c, &ic);
+                for (unsigned int i = 0; i < ic; i++) {
+                    const char *inC = ivar_getName(ilist[i]);
+                    const char *tcC = ivar_getTypeEncoding(ilist[i]);
+                    if (!inC || !tcC || tcC[0] != '@') continue;
+                    NSString *in = [NSString stringWithUTF8String:inC];
+                    NSString *lower = in.lowercaseString;
+                    if ([lower containsString:@"reticle"]) {
+                        @try {
+                            id val = object_getIvar(vc, ilist[i]);
+                            if ([val isKindOfClass:[UIView class]] && ![cands containsObject:val]) {
+                                [cands addObject:val];
+                                if ([lower containsString:@"title"]) [titles addObject:val];
+                            }
+                        } @catch (__unused NSException *e) {}
+                    }
+                }
+                if (ilist) free(ilist);
+                c = class_getSuperclass(c);
+            }
+            if (!gLTBoxPropsLogged) {
+                gLTBoxPropsLogged = YES;
+                writeLog([NSString stringWithFormat:@"[NATIVE-BOX] v196 PREditor=%@ reticle属性/ivar=%@ 属性候选view=%lu",
+                          NSStringFromClass([vc class]), [propNames componentsJoinedByString:@","], (unsigned long)cands.count]);
+            }
+            if (pvc.isViewLoaded && pvc.view) {
+                NSInteger budget = 500;
+                LTCollectClassReticleViews(pvc.view, cands, &budget);
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    for (UIWindow *w in LTVisibleSceneWindows()) {
+        if (w == overlayWindow || !w) continue;
+        NSInteger budget = 600;
+        LTCollectClassReticleViews(w, cands, &budget);
+    }
+
+    UIView *best = nil;
+    CGFloat bestScore = -1e9;
+    NSMutableArray *nearInfo = [NSMutableArray array];
+    for (id obj in cands) {
+        if (![obj isKindOfClass:[UIView class]]) continue;
+        UIView *v = (UIView *)obj;
+        @try {
+            if (!v.superview || !v.window || v.hidden || v.alpha < 0.05) continue;
+            if (gHourLabel && (v == gHourLabel || [v isDescendantOfView:gHourLabel] || [gHourLabel isDescendantOfView:v])) continue;
+            CGRect r = [v convertRect:v.bounds toView:overlayWindow ?: nil];
+            if (r.size.width < 180.0 || r.size.width > 312.0) continue;
+            if (r.size.height < 36.0 || r.size.height > 540.0) continue;
+            if (r.origin.y < 40.0 || r.origin.y > 260.0) continue;
+            if (nearInfo.count < 10) [nearInfo addObject:[NSString stringWithFormat:@"%@:%@", NSStringFromClass([v class]), NSStringFromCGRect(r)]];
+
+            CGFloat sc = 0.0;
+            if ([titles containsObject:v]) sc += 120.0;
+            NSString *cn = NSStringFromClass([v class]) ?: @"";
+            NSString *lcn = cn.lowercaseString;
+            if ([lcn containsString:@"title"]) sc += 80.0;
+            if ([lcn containsString:@"reticle"]) sc += 20.0;
+            if (v.layer.borderWidth > 0.5) sc += 15.0;
+            if (v.layer.cornerRadius > 6.0) sc += 10.0;
+            sc -= fabs(r.origin.x - 18.0) * 0.4;
+            sc -= fabs(r.origin.y - 88.0) * 0.35;
+            if (r.origin.y < 72.0) sc -= 40.0;
+            if (sc > bestScore) { bestScore = sc; best = v; }
+        } @catch (__unused NSException *e) {}
+    }
+
+    if (best && best != gLTNativeTitleBox) {
+        LTRestoreNativeTitleBox();
+        gLTNativeTitleBox = best;
+        gLTNativeTitleBoxOrigFrame = best.frame;
+        gLTNativeTitleBoxHasOrig = YES;
+        if (!gLTBoxLockLogged) {
+            gLTBoxLockLogged = YES;
+            writeLog([NSString stringWithFormat:@"[NATIVE-BOX] v196 锁定原生时间框: %@ frame=%@",
+                      NSStringFromClass([best class]), NSStringFromCGRect(best.frame)]);
+        }
+    } else if (!best && !gLTBoxLockLogged) {
+        writeLog([NSString stringWithFormat:@"[NATIVE-BOX] v196 暂未拿到原生框UIView句柄，把手按字形底+10pt贴原生右下角 | 候选附近视图=%@",
+                  [nearInfo componentsJoinedByString:@", "]]);
+    }
+}
+
+static BOOL LTComputeBoxCornerAndStretch(UIWindow *overlayWindow, CGFloat *outMaxX, CGFloat *outMaxY) {
+    CGFloat inkBotY = 166.0;
+    @try {
+        if (gHourLabel) {
+            BTTimeLabel *tl = [gHourLabel isKindOfClass:[BTTimeLabel class]] ? (BTTimeLabel *)gHourLabel : nil;
+            CGFloat yLocal = (tl && tl.btTopInBounds > 0.0) ? tl.btTopInBounds : (gBTSize * 0.04);
+            CGFloat gh = (gBTLastGlyphH > 10.0) ? gBTLastGlyphH : (tl.btFont ? BTMeasureGlyphHeight(tl.btFont) : 70.0);
+            CGPoint pTop = [gHourLabel convertPoint:CGPointMake(0.0, yLocal) toView:overlayWindow];
+            CGPoint pBot = [gHourLabel convertPoint:CGPointMake(0.0, yLocal + gh) toView:overlayWindow];
+            if (pBot.y - pTop.y >= 20.0 && pBot.y - pTop.y <= 520.0 && pTop.y >= 0.0 && pTop.y <= 400.0) {
+                inkBotY = pBot.y;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    UIView *nb = gLTNativeTitleBox;
+    if (nb && gLTNativeTitleBoxHasOrig && nb.superview && nb.window && !nb.hidden) {
+        CGFloat targetBotWinY = inkBotY + 10.0;
+        CGPoint botInSuper = [nb.superview convertPoint:CGPointMake(0.0, targetBotWinY) fromView:overlayWindow];
+        CGFloat newH = botInSuper.y - gLTNativeTitleBoxOrigFrame.origin.y;
+        LTApplyNativeBoxHeightToView(nb, newH);
+        CGPoint brWin = [nb convertPoint:CGPointMake(nb.bounds.size.width, nb.bounds.size.height) toView:overlayWindow];
+        *outMaxX = brWin.x;
+        *outMaxY = brWin.y;
+        return YES;
+    }
+    CGFloat scrW = overlayWindow.bounds.size.width;
+    if (scrW < 100.0) scrW = 320.0;
+    *outMaxX = scrW - 17.0;
+    *outMaxY = inkBotY + 10.0;
+    return NO;
 }
 
 static void LTRectOverlayHide(void) {
@@ -6846,7 +7051,6 @@ static void LTRectOverlaySync(BOOL updateLevel) {
         LTRectPassThroughWindow *w = gLTOverlayWindow;
         if (!w) return;
 
-        // 更新 windowLevel 到当前最顶的非键盘全屏窗口之上（保证原生编辑弹出的面板不会盖住把手）
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (updateLevel || now - gLTLastOverlayLevelAt > 0.6) {
             gLTLastOverlayLevelAt = now;
@@ -6864,67 +7068,24 @@ static void LTRectOverlaySync(BOOL updateLevel) {
                 w.windowLevel = topLevel + 1.0;
             }
         }
-        if (w.hidden) w.hidden = NO;
 
-        // 计算可见字形真实墨迹外接框（不用 gHourLabel 预留 500 轴的 413pt 高 frame）
-        UIFont *f = nil;
-        CGFloat topInB = gBTSize * 0.04;
-        NSString *txt = gHourLabel.text ?: @"00:00";
-        if ([gHourLabel isKindOfClass:[BTTimeLabel class]]) {
-            BTTimeLabel *tl = (BTTimeLabel *)gHourLabel;
-            if (tl.btFont) f = tl.btFont;
-            if (tl.btTopInBounds > 0.0) topInB = tl.btTopInBounds;
-            if (tl.btText.length) txt = tl.btText;
-        }
-        if (!f) f = gHourLabel.font;
-        if (!f) f = [UIFont systemFontOfSize:gBTSize];
+        LTDiscoverNativeTitleBox(nil, w);
+        CGFloat maxX = 303.0, maxY = 176.0;
+        BOOL hasNative = LTComputeBoxCornerAndStretch(w, &maxX, &maxY);
 
-        CGFloat cw = gHourLabel.bounds.size.width > 0 ? gHourLabel.bounds.size.width : w.bounds.size.width;
-        CGFloat lineW = 0.0;
-        @try {
-            NSAttributedString *as = [[NSAttributedString alloc] initWithString:txt attributes:@{ (id)kCTFontAttributeName: f }];
-            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-            if (line) {
-                lineW = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
-                CFRelease(line);
-            }
-        } @catch (__unused NSException *e) {}
-        if (lineW < 20.0 || lineW > cw * 1.2) lineW = MIN(cw * 0.86, gBTSize * 2.4);
-
-        CGFloat inkH = BTMeasureGlyphHeight(f);
-        if (inkH < 20.0 || inkH > 700.0) inkH = (gBTLastGlyphH > 40.0 ? gBTLastGlyphH : gBTSize * 2.0);
-        CGRect localGlyph = CGRectMake((cw - lineW) * 0.5, topInB, lineW, inkH);
-
-        // 转换到 overlay window 坐标：先转 gHourLabel 所在 window（同 window 内 convert 最准），再跨 window convert
-        UIWindow *srcWin = gHourLabel.window;
-        CGRect glyphBox = CGRectZero;
-        if (srcWin) {
-            CGRect rInSrc = [gHourLabel convertRect:localGlyph toView:srcWin];
-            glyphBox = [w convertRect:rInSrc fromWindow:srcWin];
-        } else {
-            glyphBox = [gHourLabel convertRect:localGlyph toView:nil];
-        }
-        if (isnan(glyphBox.origin.x) || isnan(glyphBox.origin.y) || isnan(glyphBox.size.height) ||
-            glyphBox.size.width < 20.0 || glyphBox.size.height < 10.0 ||
-            glyphBox.origin.y < -200.0 || glyphBox.origin.y > w.bounds.size.height + 100.0) {
-            static NSTimeInterval sBadBoxLog = 0;
-            if (now - sBadBoxLog > 2.0) {
-                sBadBoxLog = now;
-                writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 字形框换算异常已跳过 frame=%@", NSStringFromCGRect(glyphBox)]);
-            }
-            return;
-        }
-
-        // LG 精确外框：glyphBox 外扩 9pt，圆角 18
-        CGRect retRect = CGRectInset(glyphBox, -9.0, -9.0);
         [CATransaction begin];
-        [CATransaction setDisableActions:YES];   // 关掉隐式动画，跟手拉伸零延迟
-        w.ltReticleLayer.frame = w.bounds;
-        w.ltReticleLayer.path = [UIBezierPath bezierPathWithRoundedRect:retRect cornerRadius:18.0].CGPath;
-        // reticle 在 rootView 内容下层、把手在上层：rootView.layer 的子 layer 默认排在 subviews 之下，不会遮挡文字/把手。
-        // 把手放在外框右下角（32x32 内弧线落在框右下角边缘上）
-        w.ltHandleView.frame = CGRectMake(CGRectGetMaxX(retRect) - 18.0, CGRectGetMaxY(retRect) - 22.0, 32.0, 32.0);
+        [CATransaction setDisableActions:YES];
+        w.ltHandleView.frame = CGRectMake(maxX - 36.0, maxY - 36.0, 44.0, 44.0);
+        w.ltHandleView.hidden = NO;
         [CATransaction commit];
+        w.hidden = NO;
+
+        static NSTimeInterval sLastGeomLog = 0;
+        if (now - sLastGeomLog > 2.5) {
+            sLastGeomLog = now;
+            writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] v196 把手贴合原生框: nativeBox=%d corner=(%.1f,%.1f) HGHT=%.0f",
+                      hasNative ? 1 : 0, maxX, maxY, gBTBaseAxis]);
+        }
     } @catch (__unused NSException *e) {}
 }
 
@@ -6934,7 +7095,12 @@ static void LTExitNativeEditSession(NSString *reason) {
         return;
     }
     if (!gLTNativeEditActive) return;
-    LTPersistNativeParams(reason);
+    LTRestoreNativeTitleBox();
+    if (gLTPersistOnExitDirty || gLTStyleChangedThisSession) {
+        LTPersistNativeParams(reason);
+    } else {
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 退出原生编辑(%@)：未拖动拉长，跳过HGHT写盘，当前HGHT=%.1f", reason ?: @"", gBTBaseAxis]);
+    }
     gLTNativeEditActive = NO;
     gLTNativeEditUntil = 0.0;
     gLTPanUntil = 0.0;
@@ -6964,7 +7130,9 @@ static void LTEnterNativeEditSession(NSString *reason) {
         gShrinkAnimating = NO;
         BTShrinkStopLink();
         gAltWeightCur = 0.0;
-        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，外框+把手直拖模式 v189）", reason ?: @""]);
+        gLTPersistOnExitDirty = NO;
+        gLTStyleChangedThisSession = NO;
+        writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] 进入原生编辑联动（来源=%@，原生框拉伸+右下把手模式 v196）", reason ?: @""]);
         LTApplyNativeWeightAndColor(nil, nil, @"enter-poll");
     }
     LTRectOverlaySync(YES);
@@ -7143,6 +7311,11 @@ static void LTHookTimeUpdateTimeString(id self, SEL _cmd) {
 static void LTHookPreEditorReticle(id self, SEL _cmd) {
     if (sOrigPreEditorReticle) ((void (*)(id, SEL))sOrigPreEditorReticle)(self, _cmd);
     @try {
+        gLTPreEditorRootVC = self;
+        if ([NSThread isMainThread]) {
+            LTDiscoverNativeTitleBox(self, gLTOverlayWindow);
+            if (gLTNativeEditActive) LTRectOverlaySync(NO);
+        }
         UIViewController *vc = (UIViewController *)self;
         if (!vc.isViewLoaded || !vc.view || !vc.view.window) return;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -7256,7 +7429,7 @@ static void LTAttachNativeEditIntegration(void) {
             CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
                 &LTNativeLockStateCb, CFSTR("com.apple.springboard.lockstate"), NULL,
                 CFNotificationSuspensionBehaviorDeliverImmediately);
-            writeLog(@"[NATIVE-EDIT] v189 原生编辑联动 hook 装配完成（reticle外框+handle圆弧把手穿透window + timeView字重 + 独立定时器）");
+            writeLog(@"[NATIVE-EDIT] v196 原生编辑联动 hook 装配完成（原生框高度同步+右下弯钩把手穿透window，无自绘外框 + timeView字重/颜色 + 独立定时器）");
         } @catch (__unused NSException *e) {
             writeLog([NSString stringWithFormat:@"[NATIVE-EDIT] hook 装配异常：%@", e]);
         }
@@ -8617,6 +8790,37 @@ static int ltAcquireSingletonLock(void) {
     return -1;
 }
 
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+__attribute__((constructor(101)))
+static void ltPosixEarlyMarker(void) {
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf), "version=v196\nstage=posix-early-constructor\npid=%d\n", (int)getpid());
+    if (n > 0) {
+        int fd = open("/var/mobile/LockTime.ctor", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) {
+            ssize_t r = write(fd, buf, (size_t)n);
+            (void)r;
+            close(fd);
+            chmod("/var/mobile/LockTime.ctor", 0666);
+        }
+        char lbuf[256];
+        int ln = snprintf(lbuf, sizeof(lbuf), "v196 posix-early-constructor pid=%d uid=%d dylib dlopen OK\n", (int)getpid(), (int)getuid());
+        if (ln > 0) {
+            int lfd = open("/var/mobile/LockTime.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+            if (lfd >= 0) {
+                ssize_t r2 = write(lfd, lbuf, (size_t)ln);
+                (void)r2;
+                close(lfd);
+                chmod("/var/mobile/LockTime.log", 0666);
+            }
+        }
+    }
+}
+
 %ctor {
     // 注入铁证：ctor 一进来就用 Foundation 独立写标记文件（不依赖日志句柄/单例锁）。
     // 面板“查看诊断日志”读它判断 dylib 是否真的被 SpringBoard 加载。
@@ -8630,7 +8834,7 @@ static int ltAcquireSingletonLock(void) {
             selfPath = [NSString stringWithUTF8String:info.dli_fname];
         }
         NSString *mark = [NSString stringWithFormat:
-            @"time=%@\nproc=%@\npid=%d\nselfPath=%@\n",
+            @"version=v196\ntime=%@\nproc=%@\npid=%d\nselfPath=%@\n",
             [NSDate date], [[NSProcessInfo processInfo] processName], getpid(), selfPath];
         [mark writeToFile:ctorPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         chmod("/var/mobile/LockTime.ctor", 0666);

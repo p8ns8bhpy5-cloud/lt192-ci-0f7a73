@@ -1,22 +1,11 @@
 #!/bin/sh
-# LockTime（锁屏时间自定义 · 时间1/时间2 合并版）安装后脚本
-# 本插件只注入 SpringBoard（时间/日期/星期/农历标签 + 锁屏视图 hook），不涉及守护进程。
-# 故意不 killall SpringBoard：Sileo 安装完成后会提示“注销/Respring”，由用户手动注销一次
-# 即可加载新 dylib，避免安装中途强杀桌面导致收尾异常。任何一步失败都不阻塞安装（最后 exit 0）。
-#
-# 安装布局（与同机 iPhone13/iOS17/NathanLR+ElleKit 验证过的普通 SB tweak 一致）：
-#   deb 实体只放在传统目录
-#     /var/jb/Library/MobileSubstrate/DynamicLibraries/
-#   本脚本在安装后把同一份 dylib+filter+内置 axs66.otf 复制到 NathanLR/ElleKit 真机实际扫描的
-#     /var/jb/usr/lib/TweakInject/
-#   为什么 TweakInject 不直接打进 deb：曾在 data.tar 硬编码 TweakInject 深层文件却漏了
-#   多层父目录条目，真机 dpkg 解压报 “unable to create .../TweakInject/xxx.dylib.dpkg-new:
-#   No such file or directory”，导致包停在 unpacked、dpkg 不登记、设置入口消失。
-#   运行时复制不经过 dpkg 文件清单，可安全处理目录不存在 / 两目录为符号链接等情况。
-#   dylib 内 flock 单例锁保证两个目录都被扫描时只装配一个实例。
-# 历史教训：任何版本都不要 rm 掉 TweakInject 下的 LockTime 文件。
+# LockTime v196 postinst（回退 189 原生链路 + 原生框拉长短 + 安全原子安装）
+# 铁律：
+#  1) 绝不 cp -f 原地覆盖运行中的 dylib（192 曾因此把 SpringBoard mmap 页写坏触发 SIGBUS，留下安全模式文件）。
+#     统一先 cp 到同目录临时文件，chmod 后再 mv -f 原子替换目录项。
+#  2) 不在 postinst 里 killall / 强杀 SpringBoard，由用户安装后正常注销一次加载新 dylib。
+#  3) 清理 191~195 遗留在 TweakInject 的 LockTimePB.dylib/.plist 运行时副本（rm 仅 unlink 目录项，不破坏旧进程已映射 inode）。
 
-# 定位越狱根目录（rootless 通常为 /var/jb；兼容个别环境直接挂根）。
 JBROOT=""
 for c in /var/jb ""; do
     if [ -d "$c/Library/MobileSubstrate/DynamicLibraries" ] || [ -d "$c/usr/lib/TweakInject" ]; then
@@ -25,96 +14,132 @@ for c in /var/jb ""; do
     fi
 done
 
-if [ -n "$JBROOT" ]; then
-    DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
-    TI="$JBROOT/usr/lib/TweakInject"
+DL="$JBROOT/Library/MobileSubstrate/DynamicLibraries"
+TI="$JBROOT/usr/lib/TweakInject"
 
-    # 1) 传统目录权限归一（deb 实体文件所在）。
+copy_atomic() {
+    src="$1"
+    dst="$2"
+    mode="$3"
+    [ -f "$src" ] || return 0
+    ddir=$(dirname "$dst")
+    bname=$(basename "$dst")
+    tmp="$ddir/.${bname}.ltmp.$$"
+    rm -f "$tmp" 2>/dev/null || true
+    if cp "$src" "$tmp" 2>/dev/null; then
+        chmod "$mode" "$tmp" 2>/dev/null || true
+        chown root:wheel "$tmp" 2>/dev/null || chown 0:0 "$tmp" 2>/dev/null || true
+        if mv -f "$tmp" "$dst" 2>/dev/null; then
+            chmod "$mode" "$dst" 2>/dev/null || true
+            chown root:wheel "$dst" 2>/dev/null || chown 0:0 "$dst" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+}
+
+if [ -d "$DL" ]; then
     chmod 0755 "$DL/LockTime.dylib" 2>/dev/null || true
     chmod 0644 "$DL/LockTime.plist" 2>/dev/null || true
     chmod 0644 "$DL/axs66.otf" 2>/dev/null || true
 
-    # 2) 复制到 TweakInject（NathanLR/ElleKit 实际扫描目录）。
-    #    - 目录不存在则创建；
-    #    - 若 TweakInject 本身是指向 DynamicLibraries 的符号链接，cp 会报 same file，
-    #      用 || true 忽略（此时本就是同一份文件，无需复制）；
-    #    - 复制失败也不阻塞安装，DynamicLibraries 那份仍在。
-    #    - 内置 axs66.otf 与 dylib 同目录一起复制，BTFindBuiltinFont 会从 dylib 同目录找到它。
-    if [ -d "$DL" ]; then
-        mkdir -p "$TI" 2>/dev/null || true
-        if [ -d "$TI" ]; then
-            # 2.0) 合并迁移清理：独立 BigTime(com.xiaoyu.bigtime) 卸载后，其 postinst 运行时
-            #      复制到本 TweakInject 目录的 BigTime.dylib/BigTime.plist 不会被 dpkg 删除
-            #      （BigTime 没有 postrm，且这些副本不在 deb 文件清单内），残留会被 NathanLR
-            #      继续注入，与本合并版 LockTime 形成双 hook（时间标签被两个 dylib 同时处理，
-            #      表现为不生效/异常）。这里幂等删除这两个“BigTime 专属文件名”的运行时副本。
-            #      注意：
-            #        - 只删 BigTime.dylib / BigTime.plist，绝不 rm LockTime.*（历史教训：
-            #          TweakInject 可能是指向 DynamicLibraries 的符号链接，且 LockTime 自身
-            #          双目录副本不能删）；
-            #        - 不删 axs66.otf：它是通用字体名，LockTime 也用同名同内容文件，下面的
-            #          cp -f 会直接覆盖旧副本；若此处先 rm，在 TweakInject 为符号链接时会误删
-            #          $DL 下 LockTime 刚装好的字体实体，导致复制源缺失；
-            #        - 不删 $DL 下的 BigTime.*：那是 dpkg 数据库管理的文件，正常卸载 BigTime
-            #          时已由 dpkg 删除，此处不越界，避免破坏 dpkg 一致性。
-            for old in BigTime.dylib BigTime.plist; do
-                rm -f "$TI/$old" 2>/dev/null || true
-            done
-            for f in "$DL/LockTime.dylib" "$DL/LockTime.plist" "$DL/axs66.otf"; do
-                [ -f "$f" ] || continue
-                cp -f "$f" "$TI/" 2>/dev/null || true
-                case "$(basename "$f")" in
-                    LockTime.dylib) chmod 0755 "$TI/LockTime.dylib" 2>/dev/null || true ;;
-                    *.plist)        chmod 0644 "$TI/LockTime.plist" 2>/dev/null || true ;;
-                    *.otf)          chmod 0644 "$TI/axs66.otf" 2>/dev/null || true ;;
-                esac
-            done
+    mkdir -p "$TI" 2>/dev/null || true
+    if [ -d "$TI" ]; then
+        # 清理本包历次安装临时残留与合并进来的旧独立 BigTime 运行时副本
+        rm -f "$TI/.LockTime.dylib.ltmp."* "$TI/.LockTime.plist.ltmp."* 2>/dev/null || true
+        rm -f "$TI/BigTime.dylib" "$TI/BigTime.plist" 2>/dev/null || true
+        # 清理 191~195 postinst 拷入 TweakInject、不受 dpkg 清单管理的 PosterBoard 注入残留
+        # （v196 回退 189 单进程架构，只注入 SpringBoard，不再需要 LockTimePB 注入 PosterBoard）
+        rm -f "$TI/LockTimePB.dylib" "$TI/LockTimePB.plist" 2>/dev/null || true
+        # 清理 $DL 下可能残留的 .dpkg-new/.dpkg-old 同名旧备份不影响注入（只保留 dpkg 正常管理）
+
+        if [ ! "$DL" -ef "$TI" ]; then
+            copy_atomic "$DL/LockTime.dylib" "$TI/LockTime.dylib" 0755
+            copy_atomic "$DL/LockTime.plist" "$TI/LockTime.plist" 0644
+            copy_atomic "$DL/axs66.otf" "$TI/axs66.otf" 0644
         fi
     fi
 fi
 
-# 3) 自定义字体库目录：SpringBoard tweak 与设置面板（均以 mobile 运行）共用。
-#    提前建好并放开权限，用户装完即可用 Filza 直接放入 ttf/otf/ttc，无需先打开一次设置。
+# 安全模式文件检查与精确清理：只清理“空文件”（launchd 启动失败占位）或含 SB crash occured 的崩溃残留
+# （例如 192 cp -f 覆盖导致的 SIGBUS 留下的 .eksafemode），不碰用户音量键主动进入的安全模式。
+EKSAFE="/var/mobile/.eksafemode"
+EK_STATE="absent"
+if [ -e "$EKSAFE" ]; then
+    EK_CONTENT=$(cat "$EKSAFE" 2>/dev/null || true)
+    EK_SIZE=$(stat -f%z "$EKSAFE" 2>/dev/null || stat -c%s "$EKSAFE" 2>/dev/null || echo 0)
+    EK_STATE="present size=$EK_SIZE content=[$EK_CONTENT]"
+    case "$EK_CONTENT" in
+        *"SB crash occured"*)
+            rm -f "$EKSAFE" 2>/dev/null || true
+            EK_STATE="$EK_STATE -> removed(crash-residue)"
+            ;;
+        *)
+            if [ "$EK_SIZE" = "0" ]; then
+                rm -f "$EKSAFE" 2>/dev/null || true
+                EK_STATE="$EK_STATE -> removed(empty)"
+            fi
+            ;;
+    esac
+fi
+
+# 单例锁旧文件清理 + 运行标记/日志/偏好文件属主与可写权限修复（防 mobile 身份 SpringBoard 写不进）
+rm -f /var/mobile/Library/LockTime.singleton.lock 2>/dev/null || true
+for f in /var/mobile/LockTime.ctor /var/mobile/LockTime.log /var/mobile/LockTime.artwork.log; do
+    if [ -e "$f" ]; then
+        chown mobile:mobile "$f" 2>/dev/null || chown 501:501 "$f" 2>/dev/null || true
+        chmod 0666 "$f" 2>/dev/null || true
+    fi
+done
+PREFS_PLIST="/var/mobile/Library/Preferences/com.xiaoyu.locktime.plist"
+if [ -e "$PREFS_PLIST" ]; then
+    chown mobile:mobile "$PREFS_PLIST" 2>/dev/null || chown 501:501 "$PREFS_PLIST" 2>/dev/null || true
+    chmod 0644 "$PREFS_PLIST" 2>/dev/null || true
+fi
+
 FONT_DIR="/var/mobile/LockTime/Fonts"
 mkdir -p "$FONT_DIR" 2>/dev/null || true
 chown mobile:mobile /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || \
     chown 501:501 /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || true
 chmod 0777 /var/mobile/LockTime "$FONT_DIR" 2>/dev/null || true
 
-# 3.1) 把内置 axs66.otf 复制到字体库（时间2可变字体引擎 + 面板“选择字体”枚举都能看到）。
-#      源可能在 $DL（/var/jb/...）或根 /Library/...，逐个候选探测，失败不阻塞。
-for src in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
+for src in "$DL/axs66.otf" \
            "/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
-           "$JBROOT/usr/lib/TweakInject/axs66.otf"; do
+           "$TI/axs66.otf"; do
     if [ -f "$src" ]; then
-        cp -f "$src" "$FONT_DIR/axs66.otf" 2>/dev/null || true
+        if [ ! "$src" -ef "$FONT_DIR/axs66.otf" ]; then
+            cp "$src" "$FONT_DIR/.axs66.otf.ltmp.$$" 2>/dev/null && \
+                mv -f "$FONT_DIR/.axs66.otf.ltmp.$$" "$FONT_DIR/axs66.otf" 2>/dev/null || true
+            rm -f "$FONT_DIR/.axs66.otf.ltmp.$$" 2>/dev/null || true
+        fi
         chmod 0666 "$FONT_DIR/axs66.otf" 2>/dev/null || true
         break
     fi
 done
 
-# 4) 写安装日志（面板诊断“安装日志”读取），记录关键路径与复制结果，便于零注入排查。
 {
-    echo "===== LockTime postinst $(date) ====="
-    echo "JBROOT=[$JBROOT]"
-    echo "DL=$JBROOT/Library/MobileSubstrate/DynamicLibraries"
-    echo "TI=$JBROOT/usr/lib/TweakInject"
-    for p in "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTime.dylib" \
-             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/LockTime.plist" \
-             "$JBROOT/Library/MobileSubstrate/DynamicLibraries/axs66.otf" \
-             "$JBROOT/usr/lib/TweakInject/LockTime.dylib" \
-             "$JBROOT/usr/lib/TweakInject/LockTime.plist" \
-             "$JBROOT/usr/lib/TweakInject/axs66.otf" \
-             "$JBROOT/usr/lib/TweakInject/BigTime.dylib" \
-             "$JBROOT/usr/lib/TweakInject/BigTime.plist" \
+    echo "===== LockTime v196 postinst $(date) ====="
+    echo "POSTINST v196: atomic-copy done, no SB kill; JBROOT=[$JBROOT] EKSAFE: $EK_STATE"
+    ls -ld "$JBROOT/Library/MobileSubstrate/DynamicLibraries" "$JBROOT/usr/lib/TweakInject" "$JBROOT/usr/lib/ellekit" 2>&1 || true
+    ls -la "$TI" 2>&1 | head -60 || true
+    for p in "$DL/LockTime.dylib" \
+             "$DL/LockTime.plist" \
+             "$DL/LockTimePB.dylib" \
+             "$DL/axs66.otf" \
+             "$TI/LockTime.dylib" \
+             "$TI/LockTime.plist" \
+             "$TI/LockTimePB.dylib" \
+             "$TI/LockTimePB.plist" \
+             "$TI/axs66.otf" \
              "$FONT_DIR/axs66.otf"; do
         if [ -e "$p" ]; then
-            echo "OK   $p ($(stat -f%z "$p" 2>/dev/null || stat -c%s "$p" 2>/dev/null) bytes)"
+            echo "OK   $p ($(stat -f%z "$p" 2>/dev/null || stat -c%s "$p" 2>/dev/null) bytes, $(stat -f '%Su:%Sg %Lp' "$p" 2>/dev/null || echo statNA))"
         else
             echo "MISS $p"
         fi
     done
+    ls -l /var/jb/usr/lib/ellekit/MobileSafety.dylib /var/jb/usr/lib/ellekit/libinjector.dylib 2>&1 || true
 } >> /var/mobile/LockTime.install.log 2>/dev/null || true
+chown mobile:mobile /var/mobile/LockTime.install.log 2>/dev/null || true
 chmod 0666 /var/mobile/LockTime.install.log 2>/dev/null || true
 
 exit 0
